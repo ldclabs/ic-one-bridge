@@ -1,0 +1,18 @@
+[advisories]
+ignore = [
+    # `crypto-bigint` 0.5.5 via `ic-secp256k1` 0.3.0 -> `k256` 0.13.4 (latest
+    # `ic-secp256k1` release). The canister holds no private keys — it only
+    # performs public-key derivation (`derive_subkey_with_chain_code`), while
+    # all signing runs inside IC threshold ECDSA nodes. Remove once
+    # `ic-secp256k1` upgrades to `k256 >= 0.14` / `crypto-bigint >= 0.7.6`.
+    "RUSTSEC-2026-0387",
+
+    # `curve25519-dalek` 4.1.3 via `ic-ed25519` 0.6.0. Affects only the x86_64
+    # AVX-512 backend (`curve25519_dalek_backend="avx512"`), which is never
+    # compiled for `wasm32-unknown-unknown` canisters or enabled in host tests.
+    # Upgrading to `ic-ed25519` 0.7.0 (`curve25519-dalek` ^5.1.0) is currently
+    # blocked by `ic-ed25519` 0.7.0 requiring `thiserror ^2.0.21` while
+    # `pocket-ic` 16.1.0 pins `thiserror =2.0.18`. Remove once `pocket-ic`
+    # lifts the `thiserror` pin and `ic-ed25519` is upgraded to >= 0.7.0.
+    "RUSTSEC-2026-0620",
+]
