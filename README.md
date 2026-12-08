@@ -36,7 +36,7 @@ to `to` when given, otherwise to the caller's own principal or derived address. 
 deduplicated so a retry cannot pay twice. Polling is paced per chain — e.g. ~60s for Ethereum
 `finalized`, ~10s initial wait on Solana, and remaining-blocks estimate for confirmation-depth
 chains — with mined EVM receipts cached until confirmation. EVM payouts pipeline local nonces up
-to a configurable `nonce_window` (default 4, capped at `on_chain.max(max_live + 1)`), and Solana
+to a configurable `nonce_window` (default 4, using the first available nonce from the on-chain count), and Solana
 payouts pack up to `batch_payout_max` (default 8) instructions into one threshold-signed
 transaction (falling back to single payouts on error/expiry). When an immutable
 `OneBridgeRouter` contract is configured via `admin_set_evm_router` and approved once via
@@ -121,7 +121,9 @@ charged **only after** argument, authorization, and tombstone validation succeed
   2T-cycle reserve plus 100B cycles of headroom per active request.
 - **Wallet transfer helpers** (`erc20_transfer*`, `evm_transfer_tx`, `spl_transfer_tx`,
   `sol_transfer_tx`): separate `WalletTransferPolicy` (4/user/h, 30/h globally by default, plus
-  optional cooldown, cycles fee, and token fee).
+  optional cooldown, cycles fee, and token fee). After an unknown ledger response, the caller's
+  next helper call retries the original fee payment with the same memo and timestamp, including
+  across an upgrade.
 Authorized `sub_bridges` calling `evm_sign` supply their own cycles (checked via
 `msg_cycles_available` before acceptance) and do not consume public quota.
 
@@ -154,6 +156,9 @@ make integration-test  # local PocketIC ledger/RPC, callback traps, watchdog and
 make build-wasm  # cargo build --release --target wasm32-unknown-unknown
 make build-did   # regenerate the .did from the wasm, then dfx generate
 ```
+
+The integration suite verifies the v0.6.1 release Wasm against the SHA-256 in proposal 505
+and upgrades it with payments in flight. Set `BRIDGE_V061_WASM` to use a local copy.
 
 Releases are built by [.github/workflows/release.yml](./.github/workflows/release.yml) on a `v*`
 tag, in a digest-pinned Rust build container, with a pinned Rust toolchain, `ic-wasm` and `wasm-opt`,

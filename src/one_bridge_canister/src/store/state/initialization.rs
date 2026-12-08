@@ -66,9 +66,7 @@ pub async fn try_init_public_keys() {
     }
     crate::http_config::refresh();
     if STATE.with_borrow(|s| s.ledger_verified) {
-        // Schedule only after the whole init pass (including verify_svm_mint)
-        // settles so pending ICP->SOL payouts do not immediately trip a
-        // spurious transient error right after upgrade.
+        // Wake Solana payouts that were waiting for mint verification.
         schedule_finalize(Duration::ZERO);
     }
     if retry {
@@ -162,6 +160,8 @@ async fn verify_ledger_metadata() -> Result<(), InitFailure> {
         s.ledger_minting_account = minting;
         Ok(())
     })?;
+    // A slow Solana mint check must not hold up already funded ICP/EVM tasks.
+    schedule_finalize(Duration::ZERO);
     Ok(())
 }
 

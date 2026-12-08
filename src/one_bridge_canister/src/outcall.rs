@@ -335,87 +335,24 @@ pub fn transform_rpc_response(args: TransformArgs) -> HttpRequestResult {
             if result.is_null() {
                 Some(Value::Null)
             } else {
-                result.get("slot").and_then(Value::as_u64).map(|slot| {
-                    let err = result.pointer("/meta/err").cloned().unwrap_or(Value::Null);
-                    let canon_balances = |ptr: &str| -> Vec<Value> {
-                        result
-                            .pointer(ptr)
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                let mut rows: Vec<(u64, Value)> = arr
-                                    .iter()
-                                    .filter_map(|b| {
-                                        let idx = b.get("accountIndex").and_then(Value::as_u64)?;
-                                        let mint = b.get("mint").and_then(Value::as_str)?;
-                                        let owner =
-                                            b.get("owner").and_then(Value::as_str).unwrap_or("");
-                                        let amount = b
-                                            .pointer("/uiTokenAmount/amount")
-                                            .and_then(Value::as_str)?;
-                                        Some((
-                                            idx,
-                                            json!({
-                                                "accountIndex": idx,
-                                                "mint": mint,
-                                                "owner": owner,
-                                                "uiTokenAmount": { "amount": amount },
-                                            }),
-                                        ))
-                                    })
-                                    .collect();
-                                rows.sort_by_key(|(idx, _)| *idx);
-                                rows.into_iter().map(|(_, v)| v).collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                    let pre = canon_balances("/meta/preTokenBalances");
-                    let post = canon_balances("/meta/postTokenBalances");
-                    let account_keys: Vec<Value> = result
-                        .pointer("/transaction/message/accountKeys")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|k| {
-                                    k.as_str()
-                                        .or_else(|| k.get("pubkey").and_then(Value::as_str))
-                                        .map(|s| json!(s))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let instructions: Vec<Value> = result
-                        .pointer("/transaction/message/instructions")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|ix| {
-                                    let program_id = ix.get("programId").and_then(Value::as_str)?;
-                                    let parsed = ix.get("parsed").cloned().unwrap_or(Value::Null);
-                                    let data = ix.get("data").cloned().unwrap_or(Value::Null);
-                                    Some(json!({
-                                        "programId": program_id,
-                                        "parsed": parsed,
-                                        "data": data,
-                                    }))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    json!({
-                        "slot": slot,
-                        "meta": {
-                            "err": err,
-                            "preTokenBalances": pre,
-                            "postTokenBalances": post,
-                        },
-                        "transaction": {
-                            "message": {
-                                "accountKeys": account_keys,
-                                "instructions": instructions,
-                            }
+                // Keep the evidence for the requested transaction and balance delta.
+                // Missing fields must remain missing in their original containers.
+                Some(json!({
+                    "slot": result.get("slot"),
+                    "meta": result.get("meta").and_then(Value::as_object).map(|meta| {
+                        meta.iter()
+                            .filter(|(k, _)| matches!(k.as_str(),
+                                "err" | "preBalances" | "preTokenBalances" | "postTokenBalances"))
+                            .collect::<BTreeMap<_, _>>()
+                    }),
+                    "transaction": {
+                        "signatures": result.pointer("/transaction/signatures"),
+                        "message": {
+                            "accountKeys": result.pointer("/transaction/message/accountKeys"),
+                            "instructions": result.pointer("/transaction/message/instructions"),
                         }
-                    })
-                })
+                    }
+                }))
             }
         }
         _ => None,
@@ -950,10 +887,12 @@ pub async fn json_rpc_batch_one<H: HttpOutcall>(
     let first = response.body.iter().find(|b| !b.is_ascii_whitespace());
     if first == Some(&b'{') {
         // Some RPC proxies reject JSON-RPC batch arrays with a single error object.
-        if let Ok(err_env) = serde_json::from_slice::<RPCResponse<Value>>(&response.body)
+        // A rejected batch has no individual request ID. JSON-RPC uses null here.
+        if let Ok(env) = serde_json::from_slice::<Value>(&response.body)
+            && env["jsonrpc"] == "2.0"
             && matches!(
-                err_env.error,
-                RpcField::Present(ref e) if matches!(e.code, -32600 | -32601 | -32004)
+                env.pointer("/error/code").and_then(Value::as_i64),
+                Some(-32600 | -32601 | -32004)
             )
         {
             remember_unsupported(url, BATCH_CACHE_METHOD, now_ms());
@@ -983,7 +922,7 @@ pub async fn json_rpc_batch_one<H: HttpOutcall>(
     }
     let mut ordered: Vec<Option<Result<Value, String>>> = vec![None; calls.len()];
     for item in items {
-        if item.jsonrpc != "2.0" || item.id == 0 || item.id as usize > calls.len() {
+        if item.jsonrpc != "2.0" || item.id == 0 || item.id > calls.len() as u64 {
             return Err(format!(
                 "provider {host} answered with invalid JSON-RPC batch version or ID"
             ));
@@ -1041,38 +980,45 @@ async fn batch_fallback_singles<H: HttpOutcall>(
     Ok(results)
 }
 
-/// Sends a batch of JSON-RPC calls to independent providers concurrently (1 POST
-/// per provider) until at least two complete batches succeed.
+/// Collect two independent replies per method. A provider may support one
+/// method in a batch but fail another; only the missing votes need a fallback.
 pub async fn json_rpc_batch_two<H: HttpOutcall>(
     outcall: &H,
     providers: &[String],
     calls: &[RpcCall<'_>],
-) -> Result<Vec<Vec<Result<Value, String>>>, String> {
-    if providers.len() < 2 {
-        return Err(format!(
-            "{} provider(s) configured, 2 must answer",
-            providers.len()
-        ));
-    }
+) -> Result<[Vec<Result<Value, String>>; 2], String> {
     let ordered = unique_ordered_providers(providers);
     if ordered.len() < 2 {
         return Err("2 independent HTTPS providers are required".into());
     }
-    let mut batches = Vec::with_capacity(2);
-    let mut cursor = 0;
+    let mut votes = vec![Vec::new(); calls.len()];
+    let mut failures = vec![None; calls.len()];
     let mut last_error = "no provider answered".to_string();
-    while batches.len() < 2 && cursor < ordered.len() {
-        let count = (2 - batches.len()).min(ordered.len() - cursor);
-        let replies = futures::future::join_all(ordered[cursor..cursor + count].iter().map(
-            |url| async move { (url.as_str(), json_rpc_batch_one(outcall, url, calls).await) },
-        ))
+    let mut cursor = 0;
+    while cursor < ordered.len() {
+        let needed = votes.iter().map(|v| 2 - v.len()).max().unwrap_or(0);
+        if needed == 0 {
+            break;
+        }
+        let end = (cursor + needed).min(ordered.len());
+        let replies = futures::future::join_all(
+            ordered[cursor..end]
+                .iter()
+                .map(|url| async move { (url, json_rpc_batch_one(outcall, url, calls).await) }),
+        )
         .await;
-        cursor += count;
+        cursor = end;
         for (url, reply) in replies {
             match reply {
                 Ok(batch) => {
                     record_provider_ok(url);
-                    batches.push(batch);
+                    for (i, item) in batch.into_iter().enumerate() {
+                        match item {
+                            Ok(v) if votes[i].len() < 2 => votes[i].push(v),
+                            Err(err) => failures[i] = Some(public_error(&err, &ordered)),
+                            _ => {}
+                        }
+                    }
                 }
                 Err(err) => {
                     record_provider_fail(url, now_ms());
@@ -1081,16 +1027,21 @@ pub async fn json_rpc_batch_two<H: HttpOutcall>(
             }
         }
     }
-    if batches.len() < 2 {
-        return Err(public_error(
-            &format!(
-                "only {} of the 2 answers needed came back; last failure: {last_error}",
-                batches.len()
-            ),
-            &ordered,
-        ));
+    let mut pair = [
+        Vec::with_capacity(calls.len()),
+        Vec::with_capacity(calls.len()),
+    ];
+    for (votes, failure) in votes.into_iter().zip(failures) {
+        let mut votes = votes.into_iter();
+        for row in &mut pair {
+            row.push(
+                votes
+                    .next()
+                    .ok_or_else(|| failure.as_ref().unwrap_or(&last_error).clone()),
+            );
+        }
     }
-    Ok(batches)
+    Ok(pair)
 }
 
 fn request_args(call: &RpcCall<'_>, options: &OutcallOptions) -> Result<HttpRequestArgs, String> {
@@ -1724,6 +1675,44 @@ pub mod tests {
     }
 
     #[test]
+    fn batch_quorum_recovers_each_method_from_an_independent_provider() {
+        let results = |a, b| {
+            success_response(json!([
+                {"jsonrpc":"2.0","id":1,"result":a},
+                {"jsonrpc":"2.0","id":2,"result":b}
+            ]))
+        };
+        let mock = MockHttpOutcall::new(vec![
+            success_response(json!([
+                {"jsonrpc":"2.0","id":1,"result":11},
+                {"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"temporarily unavailable"}}
+            ])),
+            results(12, 22),
+            results(13, 23),
+        ]);
+        let calls = ["first", "second"].map(|method| RpcCall {
+            method,
+            params: &[],
+            max_response_bytes: SMALL_RESPONSE,
+        });
+        let urls = [
+            "https://a.example",
+            "https://b.example",
+            "https://c.example",
+        ]
+        .map(String::from);
+        let rows = futures::executor::block_on(json_rpc_batch_two(&mock, &urls, &calls)).unwrap();
+        assert_eq!(
+            rows,
+            [
+                vec![Ok(json!(11)), Ok(json!(22))],
+                vec![Ok(json!(12)), Ok(json!(23))]
+            ]
+        );
+        assert_eq!(mock.urls().len(), 3);
+    }
+
+    #[test]
     fn json_rpc_batch_reorders_by_id_and_falls_back_when_unsupported() {
         clear_method_cache();
         let mock = MockHttpOutcall::new(vec![success_response(json!([
@@ -1754,7 +1743,7 @@ pub mod tests {
         // Provider returning -32600 error object triggers fallback and 24h cache.
         let mock = MockHttpOutcall::new(vec![
             success_response(
-                json!({"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch disabled"}}),
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch disabled"}}),
             ),
             result("0xa".into()),
             result("0xb".into()),

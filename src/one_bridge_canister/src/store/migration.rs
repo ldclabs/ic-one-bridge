@@ -23,6 +23,20 @@ thread_local! {
     static PROGRESS: RefCell<StableCell<Cbor<Progress>, Memory>> = RefCell::new(StableCell::init(memory(mem::MIGRATION), Cbor(Progress::default())));
 }
 
+/// Wallet fees do not create archive records. Include them in the persisted
+/// fee total that each upgrade resumes from.
+pub fn wallet_fee_collected(amount: u128) {
+    PROGRESS.with_borrow_mut(|cell| {
+        let mut progress = cell.get().0.clone();
+        progress.icp_fees = progress.icp_fees.saturating_add(amount);
+        cell.set(Cbor(progress));
+    });
+    STATE.with_borrow_mut(|s| {
+        s.total_collected_fees = s.total_collected_fees.saturating_add(amount);
+        s.icp_collected_fees = s.icp_collected_fees.saturating_add(amount);
+    });
+}
+
 pub fn archive_appended(id: u64, log: &BridgeLog) {
     pending::record_archived_source(&log.from_tx, id);
     PROGRESS.with_borrow_mut(|cell| {

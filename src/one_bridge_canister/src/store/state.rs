@@ -345,7 +345,6 @@ pub async fn evm_sign(user: &Principal, message_hash: Vec<u8>) -> Result<Vec<u8>
 /// `WalletTransferPolicy` for ad-hoc wallet helper calls. Privileged callers
 /// (controllers / governance) bypass user fees.
 pub async fn charge_wallet_transfer(caller: Principal) -> Result<(), String> {
-    budget::admit_kind(caller, budget::QuotaKind::WalletTransfer)?;
     #[cfg(not(test))]
     let privileged = ic_cdk::api::is_controller(&caller)
         || STATE.with_borrow(|s| s.governance_canister == Some(caller));
@@ -354,64 +353,94 @@ pub async fn charge_wallet_transfer(caller: Principal) -> Result<(), String> {
     if privileged {
         return Ok(());
     }
-    let (policy, ledger, verified) = STATE.with_borrow(|s| {
+    let (policy, ledger, verified, prior) = STATE.with_borrow(|s| {
         (
             s.wallet_transfer_policy.clone(),
             s.token_ledger,
             s.ledger_verified,
+            s.pending_wallet_fees.get(&caller).cloned(),
         )
     });
-    if policy.cycles_fee > 0 {
-        let available = ic_cdk::api::msg_cycles_available();
-        if available < policy.cycles_fee {
-            return Err(format!(
-                "insufficient cycles for wallet transfer helper: required {}, available {}",
-                policy.cycles_fee, available
-            ));
-        }
-        ic_cdk::api::msg_cycles_accept(policy.cycles_fee);
+    if let Some(payment) = &prior
+        && payment.expired
+    {
+        return Err(expired_wallet_fee(payment.id));
     }
-    if policy.token_fee > 0 {
-        if !verified {
-            return Err("ICP: ledger metadata has not been verified".into());
-        }
-        let op_id = pending::next_id();
-        let args = TransferFromArgs {
-            spender_subaccount: None,
-            from: Account {
-                owner: caller,
-                subaccount: None,
-            },
-            to: Account {
-                owner: crate::helper::canister_id(),
-                subaccount: None,
-            },
-            amount: policy.token_fee.into(),
-            fee: None,
-            memo: Some(journal::memo(op_id)),
-            created_at_time: Some(now_ms().saturating_mul(1_000_000)),
+    // A retry continues the original fee payment, including its cycles charge.
+    let cycles_fee = if prior.is_some() {
+        0
+    } else {
+        policy.cycles_fee
+    };
+    if cycles_fee > 0 && ic_cdk::api::msg_cycles_available() < cycles_fee {
+        return Err(format!(
+            "wallet transfer helper requires {cycles_fee} attached cycles"
+        ));
+    }
+    if (prior.is_some() || policy.token_fee > 0) && !verified {
+        return Err("ICP: ledger metadata has not been verified".into());
+    }
+    budget::admit_kind(caller, budget::QuotaKind::WalletTransfer)?;
+    if cycles_fee > 0 {
+        ic_cdk::api::msg_cycles_accept(cycles_fee);
+    }
+    if policy.token_fee == 0 && prior.is_none() {
+        return Ok(());
+    }
+    let retry = prior.is_some();
+    let payment = prior.unwrap_or_else(|| {
+        let p = model::WalletFeePayment {
+            id: pending::next_id(),
+            created_at: now_ms(),
+            amount: policy.token_fee,
+            ledger,
+            expired: false,
         };
-        let res: Result<Nat, TransferFromError> =
-            crate::helper::call_result(ledger, "icrc2_transfer_from", (args,))
-                .await
-                .map_err(|e| e.message)?;
-        match res {
-            Ok(_) | Err(TransferFromError::Duplicate { .. }) => {
-                STATE.with_borrow_mut(|s| {
-                    s.total_collected_fees =
-                        s.total_collected_fees.saturating_add(policy.token_fee);
-                    s.icp_collected_fees = s.icp_collected_fees.saturating_add(policy.token_fee);
-                });
-            }
-            Err(err) => {
-                return Err(format!(
-                    "wallet transfer helper requires fee {} tokens via icrc2_approve: {err}",
-                    policy.token_fee
-                ));
-            }
+        STATE.with_borrow_mut(|s| s.pending_wallet_fees.insert(caller, p.clone()));
+        p
+    });
+    let args = TransferFromArgs {
+        spender_subaccount: None,
+        from: caller.into(),
+        to: crate::helper::canister_id().into(),
+        amount: payment.amount.into(),
+        fee: None,
+        memo: Some(journal::memo(payment.id)),
+        created_at_time: Some(payment.created_at.saturating_mul(1_000_000)),
+    };
+    let reply = crate::helper::call_result::<_, Result<Nat, TransferFromError>>(
+        payment.ledger,
+        "icrc2_transfer_from",
+        (args,),
+    )
+    .await;
+    let (uncertain, message) = match reply {
+        Ok(Ok(_) | Err(TransferFromError::Duplicate { .. })) => {
+            migration::wallet_fee_collected(payment.amount);
+            STATE.with_borrow_mut(|s| s.pending_wallet_fees.remove(&caller));
+            return Ok(());
         }
+        Ok(Err(TransferFromError::TooOld)) if retry => {
+            STATE.with_borrow_mut(|s| {
+                if let Some(p) = s.pending_wallet_fees.get_mut(&caller) {
+                    p.expired = true;
+                }
+            });
+            return Err(expired_wallet_fee(payment.id));
+        }
+        Ok(Err(err)) => (false, err.to_string()),
+        Err(err) => (err.ambiguous, err.message),
+    };
+    if !retry && !uncertain {
+        STATE.with_borrow_mut(|s| s.pending_wallet_fees.remove(&caller));
     }
-    Ok(())
+    Err(format!("wallet fee operation {}: {message}", payment.id))
+}
+
+fn expired_wallet_fee(id: u64) -> String {
+    format!(
+        "wallet fee operation {id}: the ledger can no longer deduplicate this payment. Check the debit before using cancel_operation({id}) to discard the expired request. A new helper call will charge a new fee"
+    )
 }
 
 fn derive_svm_address(public_key: &PublicKeyOutput, user: &Principal) -> Result<Pubkey, String> {
@@ -620,15 +649,6 @@ fn plan_bridge(
 
     let from = parse_target(s, from_chain).map_err(|err| format!("from_chain: {err}"))?;
     let to = parse_target(s, to_chain).map_err(|err| format!("to_chain: {err}"))?;
-    for chain in [&from, &to] {
-        let chain_errs = s.chain_error_rounds.get(chain.name()).copied().unwrap_or(0);
-        if chain_errs >= MAX_ERROR_ROUNDS {
-            return Err(format!(
-                "{}: paused after repeated errors and retries by itself, please try again later",
-                chain.name()
-            ));
-        }
-    }
     check_keys_for(s, &from)?;
     check_keys_for(s, &to)?;
     if let Some(decimals) = chain_decimals(s, &from) {
@@ -647,23 +667,15 @@ fn plan_bridge(
         }
     }
 
-    for chain in [&from, &to] {
-        if let Some(error) = pending::chain_error_at_least(chain, CHAIN_ERROR_GATE_THRESHOLD) {
-            return Err(format!("{}: waiting for recovery: {error}", chain.name()));
-        }
-    }
+    check_chain_ready(s, &from)?;
+    check_chain_ready(s, &to)?;
     if matches!(from, BridgeTarget::Evm(_)) && pending::unconfirmed_deposit(user, &from) {
         return Err("this user already has an unconfirmed deposit on the source chain".into());
     }
     if !s.icp_collected_fees_migrated {
         return Err("financial history migration is in progress".into());
     }
-    if pending::len().saturating_add(journal::open_count())
-        >= u64::from(s.resource_limits.max_pending)
-        || pending::user_count(user, 1001) >= s.resource_limits.max_pending_per_user as usize
-    {
-        return Err("pending task capacity reached".into());
-    }
+    check_pending_capacity(s, user)?;
 
     Ok(BridgePlan {
         from,
@@ -672,6 +684,30 @@ fn plan_bridge(
         token_ledger: s.token_ledger,
         fee: s.token_bridge_fee,
     })
+}
+
+fn check_chain_ready(s: &State, chain: &BridgeTarget) -> Result<(), String> {
+    if s.chain_error_rounds.get(chain.name()).copied().unwrap_or(0) >= MAX_ERROR_ROUNDS {
+        return Err(format!(
+            "{}: paused after repeated errors; please retry later",
+            chain.name()
+        ));
+    }
+    if let Some(error) = pending::chain_error_at_least(chain, CHAIN_ERROR_GATE_THRESHOLD) {
+        return Err(format!("{}: waiting for recovery: {error}", chain.name()));
+    }
+    Ok(())
+}
+
+fn check_pending_capacity(s: &State, owner: Principal) -> Result<(), String> {
+    let limit = s.resource_limits.max_pending_per_user as usize;
+    if pending::len().saturating_add(journal::open_count())
+        >= u64::from(s.resource_limits.max_pending)
+        || pending::user_count(owner, limit) >= limit
+    {
+        return Err("pending task capacity reached".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn evm_raw_hex(meta: &TxMeta) -> Result<String, String> {
@@ -728,14 +764,6 @@ pub async fn bridge_with_id(
     request_id: Option<ByteBuf>,
 ) -> Result<BridgeTx, String> {
     let _active = acquire_active_bridge_user(user)?;
-    // Validate arguments & local state BEFORE charging rate-limit quota so
-    // malformed or rejected calls cannot drain the global hourly budget.
-    let quota_kind = if from_chain == "ICP" {
-        budget::QuotaKind::PaidBridge
-    } else {
-        budget::QuotaKind::Subsidized
-    };
-    budget::check_admit(user, quota_kind)?;
     let entry = deposit_entry(
         user,
         &from_chain,
@@ -745,10 +773,6 @@ pub async fn bridge_with_id(
         request_id.as_deref().map(Vec::as_slice),
         now,
     )?;
-    // Already-handled idempotent replays perform zero external I/O and need no quota.
-    if !entry.handled {
-        budget::admit_kind(user, quota_kind)?;
-    }
     resume_deposit_entry(entry).await
 }
 
@@ -793,50 +817,48 @@ pub async fn claim_deposit(
         return Err("ICP deposits use bridge() with icrc2_approve".into());
     }
     let _active = acquire_active_bridge_user(caller)?;
-    let (source_tx, evm_router_cfg, replicate_cfg) = STATE.with_borrow(|s| {
-        if !s.ledger_verified {
-            return Err("ICP: ledger metadata has not been verified".into());
-        }
-        if !s.icp_collected_fees_migrated {
-            return Err("financial history migration is in progress".into());
-        }
-        let from_target = parse_target(s, &from_chain)?;
-        check_keys_for(s, &from_target)?;
-        if s.chain_error_rounds.get(&from_chain).copied().unwrap_or(0) >= MAX_ERROR_ROUNDS {
-            return Err(format!("{from_chain}: paused after repeated errors"));
-        }
-        if pending::len().saturating_add(journal::open_count())
-            >= u64::from(s.resource_limits.max_pending)
-        {
-            return Err("pending task capacity reached".into());
-        }
-        match from_target {
-            BridgeTarget::Sol => {
-                let sig = SvmSignature::from_str(tx_id.trim())
-                    .map_err(|e| format!("invalid SOL signature: {e}"))?;
-                Ok((
-                    BridgeTx::Sol(true, <[u8; 64]>::from(sig).into()),
-                    None,
-                    s.security_config.clone(),
-                ))
+    let (source_tx, evm_router_cfg, replicate_cfg) =
+        STATE.with_borrow(|s| -> Result<_, String> {
+            if !s.ledger_verified {
+                return Err("ICP: ledger metadata has not been verified".into());
             }
-            BridgeTarget::Evm(ref chain) => {
-                let cfg =
-                    s.evm_routers.get(chain).cloned().ok_or_else(|| {
+            if !s.icp_collected_fees_migrated {
+                return Err("financial history migration is in progress".into());
+            }
+            let from_target = parse_target(s, &from_chain)?;
+            check_keys_for(s, &from_target)?;
+            check_chain_ready(s, &from_target)?;
+            if pending::len().saturating_add(journal::open_count())
+                >= u64::from(s.resource_limits.max_pending)
+            {
+                return Err("pending task capacity reached".into());
+            }
+            match from_target {
+                BridgeTarget::Sol => {
+                    let sig = SvmSignature::from_str(tx_id.trim())
+                        .map_err(|e| format!("invalid SOL signature: {e}"))?;
+                    Ok((
+                        BridgeTx::Sol(true, <[u8; 64]>::from(sig).into()),
+                        None,
+                        s.security_config.clone(),
+                    ))
+                }
+                BridgeTarget::Evm(ref chain) => {
+                    let cfg = s.evm_routers.get(chain).cloned().ok_or_else(|| {
                         format!("{chain}: direct deposit router is not configured")
                     })?;
-                let router_addr = cfg.validate()?;
-                let hash = TxHash::from_str(tx_id.trim())
-                    .map_err(|e| format!("invalid EVM tx hash: {e}"))?;
-                Ok((
-                    BridgeTx::Evm(true, <[u8; 32]>::from(hash).into()),
-                    Some(router_addr),
-                    s.security_config.clone(),
-                ))
+                    let router_addr = cfg.validate()?;
+                    let hash = TxHash::from_str(tx_id.trim())
+                        .map_err(|e| format!("invalid EVM tx hash: {e}"))?;
+                    Ok((
+                        BridgeTx::Evm(true, <[u8; 32]>::from(hash).into()),
+                        Some(router_addr),
+                        s.security_config.clone(),
+                    ))
+                }
+                BridgeTarget::Icp => unreachable!(),
             }
-            BridgeTarget::Icp => unreachable!(),
-        }
-    })?;
+        })?;
 
     // Check anti-replay tombstone BEFORE charging quota or issuing outcalls.
     if pending::known_transaction(&source_tx).is_some()
@@ -1004,11 +1026,6 @@ pub async fn claim_deposit(
                 return Err("to address does not match the on-chain deposit memo/event".into());
             }
         }
-        if pending::len().saturating_add(journal::open_count())
-            >= u64::from(s.resource_limits.max_pending)
-        {
-            return Err("pending task capacity reached".into());
-        }
         let owner = if to == BridgeTarget::Icp {
             canonical_to
                 .as_deref()
@@ -1017,6 +1034,9 @@ pub async fn claim_deposit(
         } else {
             caller
         };
+        check_chain_ready(s, &from)?;
+        check_chain_ready(s, &to)?;
+        check_pending_capacity(s, owner)?;
         Ok::<_, String>((
             journal::DepositPlan {
                 user: owner,
@@ -1103,6 +1123,11 @@ pub(super) fn deposit_entry(
     if from_chain == to_chain {
         return Err("from_chain and to_chain cannot be the same".into());
     }
+    let kind = if from_chain == "ICP" {
+        budget::QuotaKind::PaidBridge
+    } else {
+        budget::QuotaKind::Subsidized
+    };
     if let Some(id) = request_id
         && let Some(entry) = journal::find_request(user, id)?
     {
@@ -1111,6 +1136,9 @@ pub(super) fn deposit_entry(
         };
         if !deposit_matches(plan, from_chain, to_chain, amount, to_addr)? {
             return Err("request ID belongs to different bridge arguments".into());
+        }
+        if !entry.handled {
+            budget::admit_kind(user, kind)?;
         }
         return Ok(entry);
     }
@@ -1123,6 +1151,7 @@ pub(super) fn deposit_entry(
         if !deposit_matches(plan, from_chain, to_chain, amount, to_addr)? {
             return Err(format!("resume deposit operation {} first", entry.id));
         }
+        budget::admit_kind(user, kind)?;
         if let Some(request_id) = request_id {
             journal::bind_request(user, request_id, entry.id)?;
         }
@@ -1130,6 +1159,7 @@ pub(super) fn deposit_entry(
     }
     let plan =
         STATE.with_borrow(|s| plan_bridge(s, from_chain, to_chain, amount, to_addr, user))?;
+    budget::admit_kind(user, kind)?;
     journal::for_deposit(
         journal::DepositPlan {
             user,
@@ -1290,7 +1320,7 @@ pub fn my_bridge_log(user: Principal, from_tx: BridgeTx) -> Option<BridgeLog> {
     }
 
     if let Some(id) = pending::archived_source(&from_tx) {
-        return BRIDGE_LOGS.with_borrow(|log_store| {
+        let indexed = BRIDGE_LOGS.with_borrow(|log_store| {
             let mut log = log_store.get(id)?;
             if log.user != user || log.from_tx != from_tx {
                 return None;
@@ -1298,8 +1328,11 @@ pub fn my_bridge_log(user: Principal, from_tx: BridgeTx) -> Option<BridgeLog> {
             log.id = Some(id);
             Some(BridgeLog::from(log).public_view())
         });
-    }
-    if STATE.with_borrow(|s| s.icp_collected_fees_migrated) {
+        if indexed.is_some() {
+            return indexed;
+        }
+        // Legacy duplicate sources can have separate archive entries under two owners.
+    } else if STATE.with_borrow(|s| s.icp_collected_fees_migrated) {
         return None;
     }
 
@@ -1620,7 +1653,12 @@ pub fn can_change_ledger() -> bool {
     pending::is_empty()
         && !journal::unresolved()
         && BRIDGE_LOGS.with_borrow(|logs| logs.is_empty())
-        && STATE.with_borrow(|s| s.legacy_pending.is_empty() && s.total_withdrawn_fees == 0)
+        && STATE.with_borrow(|s| {
+            s.legacy_pending.is_empty()
+                && s.pending_wallet_fees.is_empty()
+                && s.icp_collected_fees == 0
+                && s.total_withdrawn_fees == 0
+        })
 }
 
 pub fn validate_resolution(
@@ -1800,6 +1838,18 @@ pub(super) async fn run_operation(entry: journal::Entry) -> Result<BridgeTx, Str
 }
 
 pub fn cancel_operation(id: u64, owner: Principal) -> Result<(), String> {
+    if STATE.with_borrow_mut(|s| {
+        if s.pending_wallet_fees
+            .get(&owner)
+            .is_some_and(|p| p.id == id && p.expired)
+        {
+            s.pending_wallet_fees.remove(&owner);
+            return true;
+        }
+        false
+    }) {
+        return Ok(());
+    }
     let entry = journal::get(id)
         .filter(|e| e.owner == owner)
         .ok_or_else(|| "operation not found".to_string())?;

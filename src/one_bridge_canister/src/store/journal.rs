@@ -98,6 +98,11 @@ pub struct Entry {
     pub call_generation: u64,
     #[serde(default)]
     pub reconciliation: Option<Reconciliation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch_payout: bool,
+    /// Only one payout intent owns the reservation for a shared EVM transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_reservation: Option<(u64, u128)>,
 }
 
 #[derive(Clone, CandidType, Deserialize)]
@@ -351,49 +356,37 @@ pub fn open_ids_due(now: u64, take: usize) -> Vec<u64> {
     if take == 0 {
         return Vec::new();
     }
-    let candidates: Vec<u64> = OPEN.with_borrow(|open| {
-        open.keys_range((1, 0)..(2, 0))
-            .take(256)
-            .map(|(_, id)| id)
-            .collect()
-    });
     RETRY_AT.with_borrow(|backoff| {
-        let mut due = Vec::with_capacity(take);
-        for id in candidates {
-            let ready = backoff.get(&id).is_none_or(|(_, at)| *at <= now);
-            if ready {
-                due.push(id);
-                if due.len() == take {
-                    break;
-                }
-            }
-        }
-        due
+        OPEN.with_borrow(|open| {
+            open.keys_range((1, 0)..(2, 0))
+                .map(|(_, id)| id)
+                .filter(|id| backoff.get(id).is_none_or(|(_, at)| *at <= now))
+                .take(take)
+                .collect()
+        })
     })
 }
 
 /// Earliest `next_retry_at` among recoverable operations, or `None` if none exist.
 pub fn next_recovery_due(now: u64) -> Option<u64> {
-    let candidates: Vec<u64> = OPEN.with_borrow(|open| {
-        open.keys_range((1, 0)..(2, 0))
-            .take(256)
-            .map(|(_, id)| id)
-            .collect()
-    });
-    if candidates.is_empty() {
-        return None;
-    }
     RETRY_AT.with_borrow(|backoff| {
-        candidates
-            .into_iter()
-            .map(|id| backoff.get(&id).map_or(now, |(_, at)| *at))
-            .min()
+        OPEN.with_borrow(|open| {
+            let mut next: Option<u64> = None;
+            for (_, id) in open.keys_range((1, 0)..(2, 0)) {
+                let at = backoff.get(&id).map_or(now, |(_, at)| *at);
+                if at <= now {
+                    return Some(now);
+                }
+                next = Some(next.map_or(at, |prior| prior.min(at)));
+            }
+            next
+        })
     })
 }
 
 pub fn record_recovery_result(id: u64, ok: bool, now: u64) {
     RETRY_AT.with_borrow_mut(|backoff| {
-        if ok {
+        if ok || !OPEN.with_borrow(|open| open.contains_key(&(1, id))) {
             backoff.remove(&id);
         } else {
             let entry = backoff.entry(id).or_insert((0, 0));
@@ -491,6 +484,8 @@ pub fn draft(owner: Principal, purpose: Purpose, created_at: u64) -> Entry {
         revision: 0,
         call_generation: 0,
         reconciliation: None,
+        batch_payout: false,
+        gas_reservation: None,
     }
 }
 
@@ -612,9 +607,16 @@ pub fn completed(id: u64, tx: BridgeTx) -> Result<BridgeTx, String> {
 pub fn handled(id: u64) {
     if let Some(mut entry) = get(id) {
         entry.handled = true;
-        if matches!(entry.phase, Phase::Completed(_) | Phase::Rejected(_)) {
+        entry.gas_reservation = None;
+        if matches!(entry.phase, Phase::Completed(_)) {
             entry.request = None;
             entry.signed = None;
+            entry.signature = None;
+        } else if matches!(entry.phase, Phase::Rejected(_)) {
+            // A corrected rejection still needs the request and signed transaction ID.
+            if let Some((_, meta)) = &mut entry.signed {
+                meta.raw = None;
+            }
             entry.signature = None;
         }
         put(&mut entry);
@@ -776,6 +778,14 @@ pub async fn execute_with(id: u64, ledger: &impl LedgerTransport) -> Result<Brid
 /// Only a fresh signature intent can cross the signing boundary. A trap or an
 /// ambiguous signature response leaves Submitted, which requires reconciliation.
 pub fn start_signature(id: u64) -> Result<Request, String> {
+    submit_signature(id, false, None)
+}
+
+pub fn submit_signature(
+    id: u64,
+    batch_payout: bool,
+    gas_reservation: Option<(u64, u128)>,
+) -> Result<Request, String> {
     let mut entry = get(id).ok_or_else(|| "signature intent not found".to_string())?;
     if !matches!(entry.phase, Phase::Prepared) {
         return Err(
@@ -791,6 +801,8 @@ pub fn start_signature(id: u64) -> Result<Request, String> {
         return Err("not a signature request".into());
     }
     entry.phase = Phase::Submitted;
+    entry.batch_payout = batch_payout;
+    entry.gas_reservation = gas_reservation;
     put(&mut entry);
     Ok(request)
 }
@@ -1167,12 +1179,20 @@ mod tests {
             owner,
         )
         .unwrap();
+        handled(entry.id);
         failed(entry.id, "same rejection".into(), false, false);
         assert_eq!(
             STATE.with_borrow(|s| (s.total_withdrawn_fees, available_withdrawal(s))),
             (0, 200)
         );
-        completed(entry.id, BridgeTx::Icp(true, 9_999)).unwrap();
+        resolve(
+            entry.id,
+            get(entry.id).unwrap().revision,
+            Resolution::Completed(BridgeTx::Icp(true, 9_999)),
+            "ledger subsequently confirmed withdrawal".into(),
+            owner,
+        )
+        .unwrap();
         completed(entry.id, BridgeTx::Icp(true, 9_999)).unwrap();
         assert_eq!(
             STATE.with_borrow(|s| (s.total_withdrawn_fees, available_withdrawal(s))),
@@ -1228,6 +1248,20 @@ mod tests {
     }
 
     #[test]
+    fn backed_off_operations_leave_newer_work_runnable() {
+        let now = 1_000;
+        for _ in 0..256 {
+            let entry = deposit();
+            record_recovery_result(entry.id, false, now);
+        }
+        let due = deposit();
+        assert_eq!(open_ids_due(now, 4), vec![due.id]);
+        assert_eq!(next_recovery_due(now), Some(now));
+        handled(due.id);
+        assert_eq!(next_recovery_due(now), Some(now + 5_000));
+    }
+
+    #[test]
     fn open_ids_due_skips_backed_off_entry_without_starving_newer_operations() {
         let first = deposit();
         let second = deposit();
@@ -1235,10 +1269,9 @@ mod tests {
         record_recovery_result(first.id, false, 1_000);
         // First is now backed off until >= 6_000; second runs immediately!
         assert_eq!(open_ids_due(1_500, 2), vec![second.id]);
-        // Clearing request on handled Rejected entries keeps storage lean.
         failed(first.id, "rejected".into(), false, false);
         handled(first.id);
-        assert!(get(first.id).unwrap().request.is_none());
+        assert!(get(first.id).unwrap().request.is_some());
         handled(second.id);
     }
 

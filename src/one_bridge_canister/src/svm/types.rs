@@ -211,50 +211,52 @@ pub fn parse_sol_deposit(
     let meta = tx
         .get("meta")
         .ok_or_else(|| "transaction missing meta".to_string())?;
-    if !meta.get("err").is_none_or(Value::is_null) {
-        return Err("Solana transaction failed on chain".into());
+    if meta.get("err") != Some(&Value::Null) {
+        return Err("Solana transaction did not report successful execution".into());
     }
-    let account_keys: Vec<&str> = tx
+    let keys = tx
         .pointer("/transaction/message/accountKeys")
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|k| {
-                    k.as_str()
-                        .or_else(|| k.get("pubkey").and_then(Value::as_str))
-                })
-                .collect()
+        .ok_or("transaction missing account keys")?;
+    let ata_index = keys
+        .iter()
+        .position(|k| {
+            k.as_str()
+                .or_else(|| k.get("pubkey").and_then(Value::as_str))
+                == Some(bridge_ata)
         })
-        .unwrap_or_default();
-    let matches_bridge_ata = |entry: &Value| -> Option<u64> {
-        if entry.get("mint").and_then(Value::as_str)? != mint {
-            return None;
+        .ok_or("transaction does not include the bridge token account")?;
+    let balance = |field: &str| -> Result<Option<u64>, String> {
+        let rows = meta
+            .get(field)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("transaction missing {field}"))?;
+        for row in rows {
+            let index = row["accountIndex"]
+                .as_u64()
+                .ok_or("invalid token balance index")?;
+            if index == ata_index as u64 {
+                if row["mint"].as_str() != Some(mint) || row["owner"].as_str() != Some(bridge_owner)
+                {
+                    return Err("incorrect mint or owner for bridge token balance".into());
+                }
+                let amount = row
+                    .pointer("/uiTokenAmount/amount")
+                    .and_then(Value::as_str)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("invalid bridge token balance")?;
+                return Ok(Some(amount));
+            }
         }
-        let idx = entry.get("accountIndex").and_then(Value::as_u64)? as usize;
-        let owner_ok = entry
-            .get("owner")
-            .and_then(Value::as_str)
-            .is_some_and(|o| o == bridge_owner);
-        let key_ok = account_keys.get(idx).copied() == Some(bridge_ata);
-        if !key_ok || !owner_ok {
-            return None;
-        }
-        entry
-            .pointer("/uiTokenAmount/amount")
-            .and_then(Value::as_str)?
-            .parse::<u64>()
-            .ok()
+        Ok(None)
     };
-    let pre_amount = meta
-        .get("preTokenBalances")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.iter().find_map(matches_bridge_ata))
-        .unwrap_or(0);
-    let post_amount = meta
-        .get("postTokenBalances")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.iter().find_map(matches_bridge_ata))
-        .ok_or_else(|| "transaction does not credit the bridge token account".to_string())?;
+    let pre_amount = match balance("preTokenBalances")? {
+        Some(balance) => balance,
+        None if meta["preBalances"].get(ata_index).and_then(Value::as_u64) == Some(0) => 0,
+        None => return Err("missing opening balance for existing bridge token account".into()),
+    };
+    let post_amount = balance("postTokenBalances")?
+        .ok_or("transaction does not credit the bridge token account")?;
     let amount = post_amount
         .checked_sub(pre_amount)
         .filter(|delta| *delta > 0)
@@ -436,6 +438,19 @@ mod tests {
 
         // Wrong recipient ATA or failed tx rejected.
         assert!(parse_sol_deposit(&tx, "MintAddr", "BridgeOwner", "OtherAta").is_err());
+        let mut opening = tx.clone();
+        opening["meta"]["preTokenBalances"] = Value::Null;
+        assert!(parse_sol_deposit(&opening, "MintAddr", "BridgeOwner", "BridgeAta").is_err());
+        opening["meta"]["preTokenBalances"] = json!([]);
+        opening["meta"]["preBalances"] = json!([5_000, 1_000]);
+        assert!(parse_sol_deposit(&opening, "MintAddr", "BridgeOwner", "BridgeAta").is_err());
+        opening["meta"]["preBalances"] = json!([5_000, 0]);
+        assert_eq!(
+            parse_sol_deposit(&opening, "MintAddr", "BridgeOwner", "BridgeAta")
+                .unwrap()
+                .amount,
+            1_500
+        );
         let mut failed = tx;
         failed["meta"]["err"] = json!({"InstructionError": [0, "Custom"]});
         assert!(parse_sol_deposit(&failed, "MintAddr", "BridgeOwner", "BridgeAta").is_err());

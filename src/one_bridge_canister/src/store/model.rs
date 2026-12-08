@@ -186,6 +186,22 @@ impl BridgeConfigInfo {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct WalletFeePayment {
+    pub id: u64,
+    pub created_at: u64,
+    pub amount: u128,
+    pub ledger: Principal,
+    pub expired: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PendingRouterApproval {
+    pub spender: Address,
+    pub amount: u128,
+    pub transfer: SignedTransfer,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct State {
     pub key_name: String,
     pub icp_address: Principal,
@@ -266,6 +282,10 @@ pub struct State {
     pub chain_configs: HashMap<String, ChainConfig>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub evm_routers: HashMap<String, EvmRouterConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pending_router_approvals: HashMap<String, PendingRouterApproval>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pending_wallet_fees: HashMap<Principal, WalletFeePayment>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub sol_config: SolConfig,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -309,6 +329,24 @@ impl State {
             Some(56) => 6_000, // BNB fast finality
             _ => 15_000,
         }
+    }
+
+    // v0.6.1 clients interpret 42 error rounds as a global admission pause.
+    // Report that pause only while there is no pair of healthy chains to use.
+    fn public_error_rounds(&self) -> u64 {
+        if self.error_rounds < MAX_ERROR_ROUNDS {
+            return self.error_rounds;
+        }
+        let sol = (self.svm_token_address.0 != Pubkey::default()).then_some("SOL");
+        let healthy = std::iter::once("ICP")
+            .chain(sol)
+            .chain(self.evm_token_contracts.keys().map(String::as_str))
+            .filter(|chain| {
+                self.chain_error_rounds.get(*chain).copied().unwrap_or(0) < MAX_ERROR_ROUNDS
+            })
+            .take(2)
+            .count();
+        if healthy == 2 { 0 } else { self.error_rounds }
     }
 
     pub fn chain_nonce_window(&self, chain: &str) -> u8 {
@@ -465,7 +503,7 @@ impl StateInfo {
             total_withdrawn_fees: s.total_withdrawn_fees,
             total_bridge_count,
             sub_bridges: s.sub_bridges.clone(),
-            error_rounds: s.error_rounds,
+            error_rounds: s.public_error_rounds(),
             governance_canister: s.governance_canister,
         }
     }
@@ -514,6 +552,8 @@ impl State {
             evm_fee_limits: HashMap::new(),
             chain_configs: HashMap::new(),
             evm_routers: HashMap::new(),
+            pending_router_approvals: HashMap::new(),
+            pending_wallet_fees: HashMap::new(),
             sol_config: SolConfig::default(),
             security_config: SecurityConfig::default(),
             wallet_transfer_policy: WalletTransferPolicy::default(),

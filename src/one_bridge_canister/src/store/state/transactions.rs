@@ -20,7 +20,7 @@ struct EvmTxPlan {
 
 fn signing_operation(funding: Funding) -> Result<Option<u64>, String> {
     let id = match funding {
-        Funding::Verify => return Ok(None),
+        Funding::Verify | Funding::RouterApproval { .. } => return Ok(None),
         Funding::Deposit(id) => id,
         Funding::Payout {
             task_id,
@@ -111,6 +111,9 @@ async fn sign_evm_tx(
     }
 
     let client = evm_client(chain)?;
+    if funding == Funding::Verify {
+        charge_wallet_transfer(*from).await?;
+    }
     let verify_funds = !matches!(funding, Funding::Payout { .. });
     let is_payout = matches!(funding, Funding::Payout { .. });
     let token_contract = token_transfer.map(|_| to);
@@ -141,7 +144,8 @@ async fn sign_evm_tx(
     // For bridge EVM payouts, serialize nonce read + allocation + journal
     // prepare per chain so pipelined nonces never collide and a shallow reorg
     // or lagging RPC node cannot reuse a live unfinalized payout's nonce.
-    let nonce_lock = is_payout.then(|| evm_nonce_lock(chain));
+    let bridge_sender = is_payout || matches!(funding, Funding::RouterApproval { .. });
+    let nonce_lock = bridge_sender.then(|| evm_nonce_lock(chain));
     let nonce_lock_guard = match nonce_lock.as_ref() {
         Some(lock) => Some(lock.lock().await),
         None => None,
@@ -159,29 +163,24 @@ async fn sign_evm_tx(
         Funding::Payout { task_id, .. } => Some(task_id),
         _ => None,
     };
-    let _reserved_nonce = if is_payout {
-        let window = STATE.with_borrow(|s| u64::from(s.chain_nonce_window(chain)));
-        let max_pending = pending::max_live_evm_nonce(chain, exclude_task);
-        let max_reserved = max_reserved_evm_nonce(chain);
-        let highest = match (max_pending, max_reserved) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        let next_nonce = match highest {
-            Some(hi) => preflight.nonce.max(hi.saturating_add(1)),
-            None => preflight.nonce,
-        };
-        if next_nonce >= preflight.nonce.saturating_add(window) {
+    if let Funding::RouterApproval { spender, amount } = funding {
+        let previous = STATE.with_borrow(|s| s.pending_router_approvals.get(chain).cloned());
+        if let Some(previous) = previous
+            && matches!(previous.transfer.meta.deadline, TxDeadline::Nonce(n) if n >= preflight.nonce)
+        {
+            if previous.spender == spender && previous.amount == amount {
+                return Ok(previous.transfer);
+            }
             return Err(format!(
-                "{chain}: EVM nonce pipeline window ({window}) is full at on-chain nonce {}",
-                preflight.nonce
+                "{chain}: wait for the previous router approval to be mined"
             ));
         }
-        tx.nonce = next_nonce;
-        Some(reserve_evm_nonce(chain, next_nonce))
+    }
+    tx.nonce = if bridge_sender {
+        let window = STATE.with_borrow(|s| s.chain_nonce_window(chain));
+        pending::next_evm_nonce(chain, preflight.nonce, window, exclude_task)?
     } else {
-        tx.nonce = preflight.nonce;
-        None
+        preflight.nonce
     };
 
     if let Some((gas_price, max_priority_fee_per_gas)) = preflight.gas_quote {
@@ -220,8 +219,9 @@ async fn sign_evm_tx(
         tx.max_fee_per_gas,
         tx.max_priority_fee_per_gas,
     )?;
+    let reserved_at = crate::helper::now_ms();
     if is_payout {
-        budget::reserve_gas(chain, cost, now_ms, fee_limits.max_hourly_fee)?;
+        budget::reserve_gas(chain, cost, reserved_at, fee_limits.max_hourly_fee)?;
     }
     let msg_hash = tx.signature_hash();
     if let Some(id) = operation
@@ -236,14 +236,21 @@ async fn sign_evm_tx(
                 validity: None,
             },
         )
-        .and_then(|()| journal::start_signature(id).map(|_| ()))
+        .and_then(|()| {
+            journal::submit_signature(id, false, is_payout.then_some((reserved_at, cost)))
+                .map(|_| ())
+        })
     {
         if is_payout {
-            budget::refund_gas(chain, cost, now_ms);
+            budget::refund_gas(chain, cost, reserved_at);
         }
         return Err(err);
     }
-    drop(nonce_lock_guard);
+    // Payouts now own their nonce in the durable journal. Approvals hold the
+    // lock until their signed transaction has been saved for rebroadcast.
+    if is_payout {
+        drop(nonce_lock_guard);
+    }
     let sig = crate::ecdsa::sign_with_ecdsa_result(
         key_name,
         vec![from.as_slice().to_vec()],
@@ -252,7 +259,7 @@ async fn sign_evm_tx(
     .await
     .map_err(|e| {
         if is_payout && !e.ambiguous {
-            budget::refund_gas(chain, cost, now_ms);
+            budget::refund_gas(chain, cost, reserved_at);
         }
         if let Some(id) = operation {
             journal::failed(id, e.message.clone(), e.ambiguous, false);
@@ -285,6 +292,18 @@ async fn sign_evm_tx(
     };
     if let Some(id) = operation {
         journal::record_signed(id, &transfer, sig)?;
+    }
+    if let Funding::RouterApproval { spender, amount } = funding {
+        STATE.with_borrow_mut(|s| {
+            s.pending_router_approvals.insert(
+                chain.into(),
+                model::PendingRouterApproval {
+                    spender,
+                    amount,
+                    transfer: transfer.clone(),
+                },
+            );
+        });
     }
     Ok(transfer)
 }
@@ -373,7 +392,17 @@ pub async fn build_erc20_approve_tx(
         gas_limit,
         token_transfer: None,
     };
-    sign_evm_tx(chain, &bridge, plan, now_ms, Funding::Verify).await
+    sign_evm_tx(
+        chain,
+        &bridge,
+        plan,
+        now_ms,
+        Funding::RouterApproval {
+            spender: *spender,
+            amount,
+        },
+    )
+    .await
 }
 
 /// Signs a single `OneBridgeRouter.batchTransfer` transaction paying out
@@ -473,25 +502,8 @@ pub async fn build_evm_batch_payout_tx(
     let preflight = client
         .batch_preflight(&from_addr, None, false, !gas_is_fresh)
         .await?;
-    let window = STATE.with_borrow(|s| u64::from(s.chain_nonce_window(chain)));
-    let highest = match (
-        pending::max_live_evm_nonce(chain, None),
-        max_reserved_evm_nonce(chain),
-    ) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
-    let next_nonce = highest.map_or(preflight.nonce, |hi| {
-        preflight.nonce.max(hi.saturating_add(1))
-    });
-    if next_nonce >= preflight.nonce.saturating_add(window) {
-        return Err(format!(
-            "{chain}: EVM nonce pipeline window ({window}) is full at on-chain nonce {}",
-            preflight.nonce
-        ));
-    }
-    tx.nonce = next_nonce;
-    let _reserved = reserve_evm_nonce(chain, next_nonce);
+    let window = STATE.with_borrow(|s| s.chain_nonce_window(chain));
+    tx.nonce = pending::next_evm_nonce(chain, preflight.nonce, window, None)?;
 
     if let Some((gas_price, tip)) = preflight.gas_quote {
         tx.max_priority_fee_per_gas = bump_priority_fee(tip)?;
@@ -523,20 +535,13 @@ pub async fn build_evm_batch_payout_tx(
     }
     let fee_limits =
         STATE.with_borrow(|s| s.evm_fee_limits.get(chain).cloned().unwrap_or_default());
-    let batch_tx_cap = fee_limits
-        .max_transaction_fee
-        .saturating_mul(tasks.len() as u128)
-        .min(fee_limits.max_hourly_fee);
-    let batch_limits = EvmFeeLimits {
-        max_transaction_fee: batch_tx_cap,
-        ..fee_limits
-    };
-    let cost = batch_limits.transaction_cost(
+    let cost = fee_limits.transaction_cost(
         tx.gas_limit,
         tx.max_fee_per_gas,
         tx.max_priority_fee_per_gas,
     )?;
-    budget::reserve_gas(chain, cost, now_ms, fee_limits.max_hourly_fee)?;
+    let reserved_at = crate::helper::now_ms();
+    budget::reserve_gas(chain, cost, reserved_at, fee_limits.max_hourly_fee)?;
 
     let msg_hash = tx.signature_hash();
     let mut op_ids = Vec::with_capacity(tasks.len());
@@ -555,11 +560,15 @@ pub async fn build_evm_batch_payout_tx(
                 validity: None,
             },
         )?;
-        journal::start_signature(op_id)?;
+        journal::submit_signature(
+            op_id,
+            true,
+            op_ids.is_empty().then_some((reserved_at, cost)),
+        )?;
         op_ids.push(op_id);
     }
-    drop(nonce_guard);
 
+    drop(nonce_guard);
     let sig = crate::ecdsa::sign_with_ecdsa_result(
         key_name,
         vec![bridge.as_slice().to_vec()],
@@ -568,7 +577,7 @@ pub async fn build_evm_batch_payout_tx(
     .await
     .map_err(|e| {
         if !e.ambiguous {
-            budget::refund_gas(chain, cost, now_ms);
+            budget::refund_gas(chain, cost, reserved_at);
         }
         for &op_id in &op_ids {
             journal::failed(op_id, e.message.clone(), e.ambiguous, false);
@@ -684,6 +693,9 @@ pub async fn build_spl_transfer_tx(
     })?;
 
     let client = svm_client();
+    if funding == Funding::Verify {
+        charge_wallet_transfer(*from).await?;
+    }
     if !matches!(funding, Funding::Payout { .. }) {
         let is_deposit_to_bridge = matches!(funding, Funding::Deposit(_));
         let skip_ata_check = is_deposit_to_bridge && BRIDGE_SOL_ATA_EXISTS.get();
@@ -883,7 +895,7 @@ pub async fn build_spl_batch_payout_tx(
                 validity: Some(blockhash.clone().into()),
             },
         )?;
-        journal::start_signature(op_id)?;
+        journal::submit_signature(op_id, true, None)?;
         op_ids.push(op_id);
     }
 
@@ -945,6 +957,9 @@ pub async fn build_sol_transfer_tx(
     })?;
 
     let client = svm_client();
+    if funding == Funding::Verify {
+        charge_wallet_transfer(*from).await?;
+    }
     if !matches!(funding, Funding::Payout { .. }) {
         let lamports = client.get_balance(&from_addr.to_string()).await?;
         let priority_fee = STATE.with_borrow(|s| s.sol_config.priority_fee_lamports());

@@ -12,7 +12,7 @@ thread_local! {
     /// Becomes `true` once post-upgrade `wake_all` finishes re-indexing all
     /// pre-existing pending tasks into namespaces 7 (unconfirmed deposits) and
     /// 8 (all live unfinalized EVM payouts).
-    static SECONDARY_INDEX_READY: Cell<bool> = const { Cell::new(false) };
+    static SECONDARY_INDEX_READY: Cell<bool> = const { Cell::new(true) };
 }
 
 /// Cap on deferred task rewrites inside a single `select_due_for_round` call
@@ -340,69 +340,101 @@ pub fn chain_reserved_by_other(chain: &str, id: u64) -> bool {
 pub fn live_unmined_evm_count(chain: &str, exclude_id: Option<u64>) -> usize {
     let mut seen_nonces = BTreeSet::new();
     let mut unnumbered = 0usize;
-    for id in prefix_ids(chain_prefix(3, chain), 128, None) {
+    for id in prefix_ids(chain_prefix(3, chain), usize::MAX, None) {
         if Some(id) == exclude_id {
             continue;
         }
         let Some(task) = get(id) else { continue };
         match task_evm_nonce(&task) {
-            Some(nonce) => {
+            Ok(Some(nonce)) => {
                 seen_nonces.insert(nonce);
             }
-            None => unnumbered += 1,
+            Ok(None) => {}
+            Err(_) => unnumbered += 1,
         }
     }
     seen_nonces.len().saturating_add(unnumbered)
 }
 
-fn task_evm_nonce(task: &BridgeLog) -> Option<u64> {
+/// Planning entries do not yet own a nonce. A legacy payment with an unknown
+/// nonce, on the other hand, must settle before another payment can be signed.
+fn task_evm_nonce(task: &BridgeLog) -> Result<Option<u64>, String> {
     if let Some(TxMeta {
         deadline: TxDeadline::Nonce(n),
         ..
-    }) = task.to_meta
+    }) = &task.to_meta
     {
-        return Some(n);
+        return Ok(Some(*n));
     }
-    let attempt_id = task.payout_attempt?;
-    let entry = journal::get(attempt_id)?;
-    if let Some((_, meta)) = entry.signed
-        && let TxDeadline::Nonce(n) = meta.deadline
-    {
-        return Some(n);
+    if let Some(entry) = task.payout_attempt.and_then(journal::get) {
+        if task.to_tx.is_none()
+            && (matches!(entry.phase, journal::Phase::Planning)
+                || journal::signature_refused(&entry))
+        {
+            return Ok(None);
+        }
+        if let Some((_, meta)) = entry.signed
+            && let TxDeadline::Nonce(n) = meta.deadline
+        {
+            return Ok(Some(n));
+        }
+        if let Some(journal::Request::Signature {
+            deadline: TxDeadline::Nonce(n),
+            ..
+        }) = entry.request
+        {
+            return Ok(Some(n));
+        }
     }
-    if let Some(journal::Request::Signature {
-        deadline: TxDeadline::Nonce(n),
-        ..
-    }) = entry.request
-    {
-        return Some(n);
-    }
-    None
+    Err(format!(
+        "waiting for payout {} with no recorded EVM nonce",
+        task.task_id
+    ))
 }
 
-/// Highest EVM nonce among all live unfinalized payouts (both mined and unmined)
-/// on `chain`. Used so a shallow reorg or lagging RPC node cannot cause a new
-/// payout to collide with an already-signed unfinalized payout's nonce.
-pub fn max_live_evm_nonce(chain: &str, exclude_id: Option<u64>) -> Option<u64> {
-    let mut max_nonce: Option<u64> = None;
-    let ids = if SECONDARY_INDEX_READY.get() {
-        prefix_ids(chain_prefix(8, chain), 512, None)
-    } else {
-        TASKS.with_borrow(|tasks| tasks.keys().take(512).collect())
-    };
-    for id in ids {
-        if Some(id) == exclude_id {
-            continue;
-        }
-        let Some(task) = get(id) else { continue };
-        if !task.payout_may_execute() || task.to.name() != chain {
-            continue;
-        }
-        if let Some(n) = task_evm_nonce(&task) {
-            max_nonce = Some(max_nonce.map_or(n, |cur| cur.max(n)));
+pub fn secondary_index_ready() -> bool {
+    SECONDARY_INDEX_READY.get()
+}
+
+/// Choose the first unoccupied nonce in the configured window. This also fills
+/// gaps left when a lower nonce was refused while a later payment was pending.
+pub fn next_evm_nonce(
+    chain: &str,
+    first: u64,
+    window: u8,
+    exclude_id: Option<u64>,
+) -> Result<u64, String> {
+    if !secondary_index_ready() {
+        return Err("pending payout indexes are being rebuilt".into());
+    }
+    let mut occupied = BTreeSet::new();
+    let mut min_nonce = first;
+    for id in prefix_ids(chain_prefix(8, chain), usize::MAX, None) {
+        if Some(id) != exclude_id
+            && let Some(task) = get(id)
+            && let Some(nonce) = task_evm_nonce(&task)?
+        {
+            if task.is_payout_mined() {
+                min_nonce = min_nonce.max(nonce.saturating_add(1));
+            }
+            occupied.insert(nonce);
         }
     }
-    max_nonce
+    STATE.with_borrow(|s| {
+        if let Some(approval) = s.pending_router_approvals.get(chain)
+            && let TxDeadline::Nonce(nonce) = approval.transfer.meta.deadline
+        {
+            occupied.insert(nonce);
+        }
+    });
+    (0..u64::from(window))
+        .filter_map(|offset| first.checked_add(offset))
+        .find(|n| *n >= min_nonce && !occupied.contains(n))
+        .ok_or_else(|| {
+            format!(
+                "{chain}: EVM nonce pipeline window ({window}) is full at on-chain nonce {first}"
+            )
+        })
 }
 
 pub fn next_due() -> Option<u64> {
@@ -826,6 +858,25 @@ mod tests {
     }
 
     #[test]
+    fn nonce_allocation_fills_gaps_but_waits_for_unidentified_legacy_payouts() {
+        let mut queued = task("ETH");
+        queued.to_tx = Some(BridgeTx::Evm(false, [12; 32].into()));
+        insert(&queued);
+        assert!(next_evm_nonce("ETH", 10, 4, None).is_err());
+        update(queued.task_id, |t| {
+            t.to_meta = Some(TxMeta {
+                deadline: TxDeadline::Nonce(11),
+                raw: None,
+                svm_validity: None,
+            })
+        });
+        assert_eq!(next_evm_nonce("ETH", 10, 4, None), Ok(10));
+        assert_eq!(next_evm_nonce("ETH", 11, 4, None), Ok(12));
+        update(queued.task_id, |t| t.payout_mined = Some(true));
+        assert_eq!(next_evm_nonce("ETH", 10, 4, None), Ok(12));
+    }
+
+    #[test]
     fn select_due_for_round_allows_unfinalized_deposits_and_tracks_live_nonces() {
         reset();
         STATE.with_borrow_mut(|s| {
@@ -854,10 +905,10 @@ mod tests {
         assert!(picked.contains(&holder.task_id));
         assert!(picked.contains(&incoming.task_id));
 
-        // Even once mined, max_live_evm_nonce still remembers nonce 10 until finalized!
+        // Even once mined, the allocator still reserves nonce 10 until finality!
         update(holder.task_id, |t| t.payout_mined = Some(true));
-        assert_eq!(max_live_evm_nonce("ETH", None), Some(10));
-        assert_eq!(max_live_evm_nonce("ETH", Some(holder.task_id)), None);
+        assert_eq!(next_evm_nonce("ETH", 10, 4, None), Ok(11));
+        assert_eq!(next_evm_nonce("ETH", 10, 4, Some(holder.task_id)), Ok(10));
 
         // Single transient error does not hit threshold 3.
         update(holder.task_id, |t| {
@@ -900,7 +951,7 @@ mod tests {
             deposit.user,
             &BridgeTarget::Evm("ETH".into())
         ));
-        assert_eq!(max_live_evm_nonce("ETH", None), Some(42));
+        assert_eq!(next_evm_nonce("ETH", 42, 4, None), Ok(43));
 
         // 2. Simulate rollback to v0.6.1 deleting TASKS without clearing namespaces 7 & 8.
         TASKS.with_borrow_mut(|tasks| {
@@ -912,7 +963,7 @@ mod tests {
             deposit.user,
             &BridgeTarget::Evm("ETH".into())
         ));
-        assert_eq!(max_live_evm_nonce("ETH", None), None);
+        assert_eq!(next_evm_nonce("ETH", 42, 4, None), Ok(42));
         let remaining_7_8 =
             INDEX.with_borrow(|index| index.range((Included(vec![7]), Excluded(vec![9]))).count());
         assert_eq!(remaining_7_8, 0);

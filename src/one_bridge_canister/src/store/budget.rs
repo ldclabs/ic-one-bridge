@@ -500,6 +500,10 @@ fn current_cycles() -> u128 {
     }
 }
 
+fn other_active_users(user: &Principal) -> usize {
+    ACTIVE_BRIDGE_USERS.with_borrow(|users| users.len() - usize::from(users.contains(user)))
+}
+
 /// Read-only admission guard: rejects callers that are already over quota
 /// without mutating usage counters, so invalid/unauthorized calls cannot drain
 /// the global hourly budget.
@@ -509,7 +513,7 @@ pub fn check_admit(user: Principal, kind: QuotaKind) -> Result<(), String> {
     }
     let (limits, wallet_policy) =
         STATE.with_borrow(|s| (s.resource_limits.clone(), s.wallet_transfer_policy.clone()));
-    let active = ACTIVE_BRIDGE_USERS.with_borrow(BTreeSet::len);
+    let active = other_active_users(&user);
     let cycles = current_cycles();
     with_usage_ref(|usage| {
         check_quota(
@@ -533,7 +537,7 @@ pub fn admit_kind(user: Principal, kind: QuotaKind) -> Result<(), String> {
     }
     let (limits, wallet_policy) =
         STATE.with_borrow(|s| (s.resource_limits.clone(), s.wallet_transfer_policy.clone()));
-    let active = ACTIVE_BRIDGE_USERS.with_borrow(BTreeSet::len);
+    let active = other_active_users(&user);
     let cycles = current_cycles();
     with_usage(|usage| {
         charge_inner(
@@ -582,6 +586,18 @@ pub fn refund_gas(chain: &str, cost: u128, now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_active_slot_admits_its_owner_and_refuses_another_caller() {
+        STATE.with_borrow_mut(|s| s.resource_limits.max_active_requests = 1);
+        let alice = Principal::from_slice(&[1]);
+        let bob = Principal::from_slice(&[2]);
+        let guard = acquire_active_bridge_user(alice).unwrap();
+        assert!(admit_kind(alice, QuotaKind::WalletTransfer).is_ok());
+        assert!(check_admit(bob, QuotaKind::WalletTransfer).is_err());
+        drop(guard);
+        assert!(check_admit(bob, QuotaKind::WalletTransfer).is_ok());
+    }
+
     #[test]
     fn funded_repeated_requests_and_sybil_requests_are_bounded() {
         let limits = ResourceLimits {

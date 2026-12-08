@@ -529,17 +529,23 @@ fn register_evm_chain(
 }
 
 fn setup_bridge(hooks: bool) -> (PocketIc, Rpc, Principal, Principal, Principal, Principal) {
+    setup_bridge_module(wasm(if hooks {
+        "bridge-hooks.wasm"
+    } else {
+        "bridge.wasm"
+    }))
+}
+
+fn setup_bridge_module(
+    module: Vec<u8>,
+) -> (PocketIc, Rpc, Principal, Principal, Principal, Principal) {
     let pic = test_network();
     let user = Principal::self_authenticating([7; 32]);
     let admin = Principal::self_authenticating([9; 32]);
     let ledger = deploy(&pic, wasm("ledger.wasm"), encode_args(()).unwrap());
     let bridge = deploy(
         &pic,
-        wasm(if hooks {
-            "bridge-hooks.wasm"
-        } else {
-            "bridge.wasm"
-        }),
+        module,
         encode_one(Some(Args::Init(Init {
             key_name: "test_key_1".into(),
             token_name: "Fixture".into(),
@@ -842,6 +848,195 @@ fn ledger_rejections_and_temporary_failures_do_not_duplicate_deposits() {
     }
     // Successful EVM payouts do not query ledger fees.
     assert_eq!(stats(&pic, ledger).fee_calls, 0);
+}
+
+#[test]
+#[ignore = "build fixture and test Wasm with make integration-test"]
+fn direct_v061_upgrade_resumes_signed_payments_and_preserves_history() {
+    let (pic, mut rpc, bridge, ledger, user, _) = setup_bridge_module(wasm("bridge-v061.wasm.gz"));
+    let bridge_call = |from: &str, to: &str, amount: u128, key: u8| {
+        encode_args((
+            from,
+            to,
+            amount,
+            None::<String>,
+            ByteBuf::from([key].as_slice()),
+        ))
+        .unwrap()
+    };
+    let archived = bridge_result(
+        update(
+            &pic,
+            &mut rpc,
+            bridge,
+            user,
+            "bridge_with_id",
+            bridge_call("ICP", "ETH", 100, 1),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    pump(&pic, &mut rpc, 50);
+    assert_eq!(info(&pic, bridge).total_bridge_count, 1);
+
+    rpc.reorg = true;
+    let deposit = bridge_result(
+        update(
+            &pic,
+            &mut rpc,
+            bridge,
+            user,
+            "bridge_with_id",
+            bridge_call("ETH", "ICP", 200, 2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let outgoing = bridge_result(
+        update(
+            &pic,
+            &mut rpc,
+            bridge,
+            user,
+            "bridge_with_id",
+            bridge_call("ICP", "ETH", 300, 3),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    pump(&pic, &mut rpc, 35);
+    let before = info(&pic, bridge);
+    assert_eq!(before.pending_count, 2);
+    let old_log = |tx: &Tx| {
+        query::<Result<Log, String>>(&pic, bridge, user, "my_bridge_log", encode_one(tx).unwrap())
+            .unwrap()
+    };
+    let signed = old_log(&outgoing).to_tx.expect("v0.6.1 signed the payout");
+    let tx_count = rpc.txs.len();
+    assert_eq!(tx_count, 3);
+    assert_eq!(stats(&pic, ledger).outgoing, 0);
+
+    pic.upgrade_canister(bridge, wasm("bridge.wasm"), encode_args(()).unwrap(), None)
+        .unwrap();
+    ready(&pic, &mut rpc, bridge);
+    assert_eq!(info(&pic, bridge).evm_address, before.evm_address);
+    assert_eq!(old_log(&outgoing).to_tx, Some(signed.clone()));
+    assert_eq!(old_log(&archived).fee, 1);
+    assert_eq!(
+        bridge_result(
+            update(
+                &pic,
+                &mut rpc,
+                bridge,
+                user,
+                "bridge_with_id",
+                bridge_call("ETH", "ICP", 200, 2)
+            )
+            .unwrap()
+        )
+        .unwrap(),
+        deposit
+    );
+
+    rpc.reorg = false;
+    pump(&pic, &mut rpc, 90);
+    let after = info(&pic, bridge);
+    assert_eq!(
+        (
+            after.pending_count,
+            after.total_bridge_count,
+            after.total_bridged_tokens,
+            after.icp_collected_fees
+        ),
+        (0, 3, 600, 2)
+    );
+    assert_eq!(stats(&pic, ledger).incoming, 2);
+    assert_eq!(stats(&pic, ledger).outgoing, 1);
+    assert_eq!(stats(&pic, ledger).last_amount, 199);
+    assert_eq!(rpc.txs.len(), tx_count);
+    assert!(rpc.replicated_calls > 0);
+    let Tx::Evm(_, hash) = signed else {
+        panic!("expected EVM payout");
+    };
+    assert_eq!(old_log(&outgoing).to_tx, Some(Tx::Evm(true, hash)));
+}
+
+#[test]
+#[ignore = "build fixture and test Wasm with make integration-test"]
+fn wallet_fee_is_charged_after_validation_and_survives_upgrade() {
+    #[derive(CandidType)]
+    struct Policy {
+        requests_per_hour: u32,
+        requests_per_user_hour: u32,
+        cooldown_secs: u64,
+        cycles_fee: u128,
+        token_fee: u128,
+    }
+    let (pic, mut rpc, bridge, ledger, user, admin) = setup_bridge(false);
+    let policy = Policy {
+        requests_per_hour: 2,
+        requests_per_user_hour: 2,
+        cooldown_secs: 0,
+        cycles_fee: 0,
+        token_fee: 7,
+    };
+    decode_one::<Result<(), String>>(
+        &update(
+            &pic,
+            &mut rpc,
+            bridge,
+            admin,
+            "admin_set_wallet_transfer_policy",
+            encode_one(policy).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let to = Address::from([0x33; 20]).to_string();
+    set_ledger_mode(&pic, &mut rpc, ledger, 1);
+    for (chain, amount) in [("MISSING", 100u128), ("ETH", 0), ("ETH", 100)] {
+        let result = decode_one::<Result<String, String>>(
+            &update(
+                &pic,
+                &mut rpc,
+                bridge,
+                user,
+                "erc20_transfer_tx",
+                encode_args((chain, &to, amount)).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            result.is_err(),
+            "invalid request or ambiguous ledger response"
+        );
+    }
+    assert_eq!(stats(&pic, ledger).incoming, 1);
+    assert_eq!(info(&pic, bridge).icp_collected_fees, 0);
+    pic.upgrade_canister(bridge, wasm("bridge.wasm"), encode_args(()).unwrap(), None)
+        .unwrap();
+    ready(&pic, &mut rpc, bridge);
+    decode_one::<Result<String, String>>(
+        &update(
+            &pic,
+            &mut rpc,
+            bridge,
+            user,
+            "erc20_transfer_tx",
+            encode_args(("ETH", &to, 100u128)).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(stats(&pic, ledger).incoming, 1);
+    pic.upgrade_canister(bridge, wasm("bridge.wasm"), encode_args(()).unwrap(), None)
+        .unwrap();
+    ready(&pic, &mut rpc, bridge);
+    assert_eq!(info(&pic, bridge).icp_collected_fees, 7);
+    assert_eq!(stats(&pic, ledger).incoming, 1);
 }
 
 #[test]
@@ -2220,6 +2415,7 @@ fn p0_to_p3_sybil_dos_protection_batch_payouts_and_direct_claim_deposit() {
                 }]
             },
             "transaction": {
+                "signatures": [sol_sig.to_string()],
                 "message": {
                     "accountKeys": ["UserSolWallet", bridge_ata],
                     "instructions": [{

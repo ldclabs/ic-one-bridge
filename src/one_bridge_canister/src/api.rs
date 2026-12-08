@@ -108,7 +108,6 @@ async fn erc20_transfer_tx(chain: String, to: String, icp_amount: u128) -> Resul
     let to_addr = parse_evm_address(&to)?;
     let caller = msg_caller()?;
     let _signing = store::acquire_active_bridge_user(caller)?;
-    store::state::charge_wallet_transfer(caller).await?;
     let signed_tx = store::state::build_erc20_transfer_tx(
         &chain,
         &caller,
@@ -126,7 +125,6 @@ async fn erc20_transfer(chain: String, to: String, icp_amount: u128) -> Result<S
     let to_addr = parse_evm_address(&to)?;
     let caller = msg_caller()?;
     let _signing = store::acquire_active_bridge_user(caller)?;
-    store::state::charge_wallet_transfer(caller).await?;
     let signed_tx = store::state::build_erc20_transfer_tx(
         &chain,
         &caller,
@@ -151,7 +149,6 @@ async fn evm_transfer_tx(chain: String, to: String, evm_amount: u128) -> Result<
     }
     let caller = msg_caller()?;
     let _signing = store::acquire_active_bridge_user(caller)?;
-    store::state::charge_wallet_transfer(caller).await?;
     let signed_tx = store::state::build_evm_transfer_tx(
         &chain,
         &caller,
@@ -169,7 +166,6 @@ async fn spl_transfer_tx(to: String, icp_amount: u128) -> Result<String, String>
     let to_addr = Pubkey::from_str(&to).map_err(|err| format!("invalid to address: {}", err))?;
     let caller = msg_caller()?;
     let _signing = store::acquire_active_bridge_user(caller)?;
-    store::state::charge_wallet_transfer(caller).await?;
     let signed_tx =
         store::state::build_spl_transfer_tx(&caller, &to_addr, icp_amount, Funding::Verify).await?;
     Ok(store::state::svm_raw(&signed_tx.meta)?.to_base64())
@@ -183,7 +179,6 @@ async fn sol_transfer_tx(to: String, sol_amount: u64) -> Result<String, String> 
     }
     let caller = msg_caller()?;
     let _signing = store::acquire_active_bridge_user(caller)?;
-    store::state::charge_wallet_transfer(caller).await?;
     let signed_tx =
         store::state::build_sol_transfer_tx(&caller, &to_addr, sol_amount, Funding::Verify).await?;
     Ok(store::state::svm_raw(&signed_tx.meta)?.to_base64())

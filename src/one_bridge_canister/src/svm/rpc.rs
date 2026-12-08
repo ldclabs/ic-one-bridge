@@ -76,7 +76,7 @@ impl<H: HttpOutcall> SvmClient<H> {
         if others.is_empty() {
             return Err("2 independent HTTPS providers are required".into());
         }
-        let valid = json_rpc_call(
+        json_rpc_call(
             &self.outcall,
             &others,
             RpcCall {
@@ -91,14 +91,13 @@ impl<H: HttpOutcall> SvmClient<H> {
                 if res.context.slot < candidate.context_slot {
                     return Err("blockhash provider is behind its required context".into());
                 }
-                Ok(res.value)
+                res.value.then_some(()).ok_or_else(|| {
+                    "independent provider did not validate the recent blockhash".into()
+                })
             },
             Agreement::First,
         )
         .await?;
-        if !valid {
-            return Err("two providers must validate the recent blockhash".into());
-        }
         Ok(candidate)
     }
 
@@ -480,6 +479,13 @@ impl<H: HttpOutcall> SvmClient<H> {
             None,
             |res: Option<Value>| {
                 let tx = res.ok_or_else(|| "finalized Solana transaction not found".to_string())?;
+                if tx
+                    .pointer("/transaction/signatures/0")
+                    .and_then(Value::as_str)
+                    != Some(signature)
+                {
+                    return Err("Solana transaction signature does not match the claim".into());
+                }
                 parse_sol_deposit(&tx, mint, bridge_owner, bridge_ata)
             },
             Agreement::Two(same),

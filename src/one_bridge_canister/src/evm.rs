@@ -5,9 +5,8 @@ use std::sync::LazyLock;
 
 use crate::outcall::{
     Agreement, BLOCK_RESPONSE, HttpOutcall, LARGE_RESPONSE, OutcallOptions, RpcCall,
-    SMALL_RESPONSE, as_is, higher, json_rpc_batch_one, json_rpc_batch_two, json_rpc_call,
-    json_rpc_call_with_fallback, json_rpc_call_with_options, lower, same, transform_mode,
-    two_provider_verdict,
+    SMALL_RESPONSE, as_is, higher, json_rpc_batch_two, json_rpc_call, json_rpc_call_with_fallback,
+    json_rpc_call_with_options, lower, same, transform_mode, two_provider_verdict,
 };
 
 pub use alloy_primitives::{Address, TxHash};
@@ -380,12 +379,12 @@ impl<H: HttpOutcall> EvmClient<H> {
     pub async fn batch_get_receipts(
         &self,
         tx_hashes: &[TxHash],
-    ) -> Result<Vec<Option<EvmReceipt>>, String> {
+    ) -> Result<Vec<Result<Option<EvmReceipt>, String>>, String> {
         if tx_hashes.is_empty() {
             return Ok(Vec::new());
         }
         if tx_hashes.len() == 1 {
-            return Ok(vec![self.get_transaction_receipt(&tx_hashes[0]).await?]);
+            return Ok(vec![self.get_transaction_receipt(&tx_hashes[0]).await]);
         }
         let param_vecs: Vec<[Value; 1]> =
             tx_hashes.iter().map(|h| [h.to_string().into()]).collect();
@@ -406,16 +405,15 @@ impl<H: HttpOutcall> EvmClient<H> {
                     .map(|r| r.map(EvmReceipt::canonical))
                     .map_err(|e| format!("undecodable receipt: {e}"))
             };
-            let a = decode(&batches[0][i])?;
-            let b = decode(&batches[1][i])?;
-            if a == b {
-                out.push(a);
-            } else if self.providers.len() > 2 {
-                // One of the first two providers lagged; let 2-of-N settle it.
-                out.push(self.get_transaction_receipt(&tx_hashes[i]).await?);
-            } else {
-                out.push(None);
-            }
+            let result = match (decode(&batches[0][i]), decode(&batches[1][i])) {
+                (Ok(a), Ok(b)) if a == b => Ok(a),
+                (Ok(_), Ok(_)) if self.providers.len() > 2 => {
+                    self.get_transaction_receipt(&tx_hashes[i]).await
+                }
+                (Ok(_), Ok(_)) => Ok(None),
+                (Err(err), _) | (_, Err(err)) => Err(err),
+            };
+            out.push(result);
         }
         Ok(out)
     }
@@ -706,11 +704,8 @@ impl<H: HttpOutcall> EvmClient<H> {
             .await
     }
 
-    /// Verifies that `sender`'s finalized nonce moved past `nonce` while
-    /// `tx_hash` has no receipt. In non-replicated mode batches nonce + receipt
-    /// into one HTTP request per provider (reducing cross-backend skew and
-    /// halving outcalls); in replicated mode applies clamping transforms so all
-    /// subnet replicas reach consensus before a payout is re-signed.
+    /// Read the receipt after the same provider has observed a spent nonce.
+    /// JSON-RPC batches may execute their elements in any order.
     pub async fn replaced_with_replication(
         &self,
         sender: &Address,
@@ -734,34 +729,31 @@ impl<H: HttpOutcall> EvmClient<H> {
                     Agreement::First,
                 )
                 .await?;
+                if replicated {
+                    let options = OutcallOptions::replicated(transform_mode::with_u64(
+                        transform_mode::EVM_MIN_BLOCK,
+                        tip,
+                    ));
+                    let verified = json_rpc_call_with_options(
+                        &self.outcall,
+                        one,
+                        RpcCall {
+                            method: "eth_blockNumber",
+                            params: &[],
+                            max_response_bytes: SMALL_RESPONSE,
+                        },
+                        None,
+                        hex_to_u64,
+                        Agreement::First,
+                        &options,
+                    )
+                    .await?;
+                    if verified < tip {
+                        return Ok(false);
+                    }
+                }
                 format!("0x{:x}", tip.saturating_sub(self.max_confirmations))
             };
-            if !replicated {
-                let p_nonce = [sender.to_string().into(), tag.clone().into()];
-                let p_receipt = [tx_hash.to_string().into()];
-                let calls = [
-                    RpcCall {
-                        method: "eth_getTransactionCount",
-                        params: &p_nonce,
-                        max_response_bytes: SMALL_RESPONSE,
-                    },
-                    RpcCall {
-                        method: "eth_getTransactionReceipt",
-                        params: &p_receipt,
-                        max_response_bytes: LARGE_RESPONSE,
-                    },
-                ];
-                let replies = json_rpc_batch_one(&self.outcall, &one[0], &calls).await?;
-                let cur_hex: String =
-                    serde_json::from_value(replies[0].clone()?).map_err(|e| e.to_string())?;
-                let current = hex_to_u64(cur_hex)?;
-                if current <= nonce {
-                    return Ok(false);
-                }
-                let receipt: Option<EvmReceipt> =
-                    serde_json::from_value(replies[1].clone()?).map_err(|e| e.to_string())?;
-                return Ok(receipt.is_none());
-            }
             let nonce_opts = if replicated {
                 OutcallOptions::replicated(transform_mode::with_u64(
                     transform_mode::EVM_MIN_NONCE,
@@ -1332,51 +1324,70 @@ mod tests {
 
     #[test]
     fn a_replacement_verdict_needs_two_providers_each_seeing_nonce_and_receipt() {
-        crate::outcall::clear_method_cache();
         let sender = Address::from([1; 20]);
         let tx_hash = TxHash::from([2; 32]);
-        let batch_reply = |nonce_hex: &str, receipt: Value| {
-            success_response(json!([
-                {"jsonrpc": "2.0", "id": 1, "result": nonce_hex},
-                {"jsonrpc": "2.0", "id": 2, "result": receipt}
-            ]))
-        };
 
-        // both providers (batched: 1 POST per provider = 2 outcalls instead of 4!)
+        // both providers: nonce moved past 4, no receipt
         let mock = MockHttpOutcall::new(vec![
-            batch_reply("0x5", Value::Null),
-            batch_reply("0x5", Value::Null),
+            result("0x5".into()),
+            result(Value::Null),
+            result("0x5".into()),
+            result(Value::Null),
         ]);
         assert_eq!(
             futures::executor::block_on(client(&mock, 2).replaced(&sender, 4, &tx_hash)),
             Ok(true)
         );
-        assert_eq!(mock.urls(), vec!["https://rpc0", "https://rpc1"]);
+        assert_eq!(
+            mock.urls(),
+            vec![
+                "https://rpc0",
+                "https://rpc0",
+                "https://rpc1",
+                "https://rpc1"
+            ]
+        );
+        assert_eq!(
+            mock.methods(),
+            vec![
+                "eth_getTransactionCount",
+                "eth_getTransactionReceipt",
+                "eth_getTransactionCount",
+                "eth_getTransactionReceipt"
+            ]
+        );
 
         // the second provider lags: its nonce has not moved, so no verdict
         let mock = MockHttpOutcall::new(vec![
-            batch_reply("0x5", Value::Null),
-            batch_reply("0x4", Value::Null),
+            result("0x5".into()),
+            result(Value::Null),
+            result("0x4".into()),
         ]);
         assert_eq!(
             futures::executor::block_on(client(&mock, 2).replaced(&sender, 4, &tx_hash)),
             Ok(false)
         );
-        assert_eq!(mock.urls().len(), 2);
+        assert_eq!(mock.urls().len(), 3);
 
-        // a provider that has the receipt: short-circuits after 1 call
+        // a provider that has the receipt: the nonce was spent by this very
+        // transaction, whatever another provider says
         let mock = MockHttpOutcall::new(vec![
-            batch_reply("0x5", receipt_json("0x1")),
-            batch_reply("0x5", Value::Null),
+            result("0x5".into()),
+            result(receipt_json("0x1")),
+            result("0x5".into()),
+            result(Value::Null),
         ]);
         assert_eq!(
             futures::executor::block_on(client(&mock, 2).replaced(&sender, 4, &tx_hash)),
             Ok(false)
         );
-        assert_eq!(mock.urls().len(), 1);
 
         // one provider down: one verdict is not enough
-        let mock = MockHttpOutcall::new(vec![Err("down".into()), batch_reply("0x5", Value::Null)]);
+        let mock = MockHttpOutcall::new(vec![
+            Err("down".into()),
+            result("0x5".into()),
+            result(Value::Null),
+        ]);
         assert!(
             futures::executor::block_on(client(&mock, 2).replaced(&sender, 4, &tx_hash)).is_err()
         );

@@ -297,8 +297,6 @@ thread_local! {
     static SOL_RENT_CACHE: RefCell<HashMap<u64, (u64, u64)>> = RefCell::new(HashMap::new());
     /// Tasks whose prior batched payout failed or expired fall back to single-tx retry.
     static BATCH_FALLBACK_TASKS: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
-    /// Nonces reserved by in-flight bridge EVM payout signers before `to_meta` is committed.
-    static RESERVED_EVM_NONCES: RefCell<HashMap<String, BTreeSet<u64>>> = RefCell::new(HashMap::new());
     /// Count of active `evm_sign` sub-bridge calls for concurrency accounting.
     static ACTIVE_SUB_BRIDGE_SIGNS: Cell<usize> = const { Cell::new(0) };
 }
@@ -349,37 +347,6 @@ fn evm_nonce_lock(chain: &str) -> Rc<futures::lock::Mutex<()>> {
             .or_insert_with(|| Rc::new(futures::lock::Mutex::new(())))
             .clone()
     })
-}
-
-struct ReservedNonceGuard {
-    chain: String,
-    nonce: u64,
-}
-impl Drop for ReservedNonceGuard {
-    fn drop(&mut self) {
-        RESERVED_EVM_NONCES.with_borrow_mut(|map| {
-            if let Some(set) = map.get_mut(&self.chain) {
-                set.remove(&self.nonce);
-                if set.is_empty() {
-                    map.remove(&self.chain);
-                }
-            }
-        });
-    }
-}
-
-fn reserve_evm_nonce(chain: &str, nonce: u64) -> ReservedNonceGuard {
-    RESERVED_EVM_NONCES.with_borrow_mut(|map| {
-        map.entry(chain.to_string()).or_default().insert(nonce);
-    });
-    ReservedNonceGuard {
-        chain: chain.to_string(),
-        nonce,
-    }
-}
-
-fn max_reserved_evm_nonce(chain: &str) -> Option<u64> {
-    RESERVED_EVM_NONCES.with_borrow(|map| map.get(chain).and_then(|s| s.last().copied()))
 }
 
 fn mark_batch_fallback(task_id: u64) {
@@ -584,6 +551,10 @@ pub enum Funding {
     /// the canister real cycles, and anyone can ask for a signature, so
     /// without the check an empty address could drain the canister.
     Verify,
+    RouterApproval {
+        spender: Address,
+        amount: u128,
+    },
     /// The bridge's own address, paying out a deposit a round has confirmed.
     Deposit(u64),
     Payout {
@@ -671,6 +642,7 @@ impl TaskOutcome {
 /// A signed transaction and what it takes to follow it up: the one encoding
 /// shared by the durable intent, the pending task and the broadcaster. The
 /// journal stores it as a `(tx, meta)` tuple.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SignedTransfer {
     pub tx: BridgeTx,
     pub meta: TxMeta,
@@ -762,7 +734,10 @@ async fn read_once<T: Clone>(
     result
 }
 
-type ReceiptBatchSlot = (Vec<TxHash>, ReadSlot<Vec<Option<EvmReceipt>>>);
+type ReceiptBatchSlot = (
+    Vec<TxHash>,
+    ReadSlot<Vec<Result<Option<EvmReceipt>, String>>>,
+);
 type SolStatusChunk = (Vec<String>, ReadSlot<Vec<SolTxStatus>>);
 
 #[derive(Clone, Default)]
@@ -836,15 +811,8 @@ impl FinalizeContext {
         if let Some(chunks) = self.evm_receipt_batches.get(chain) {
             for (hashes, slot) in chunks {
                 if let Ok(index) = hashes.binary_search(tx_hash) {
-                    if hashes.len() == 1 {
-                        return read_once(slot, async {
-                            Ok(vec![client.get_transaction_receipt(tx_hash).await?])
-                        })
-                        .await
-                        .map(|mut v| v.pop().flatten());
-                    }
                     let receipts = read_once(slot, client.batch_get_receipts(hashes)).await?;
-                    return Ok(receipts.get(index).cloned().flatten());
+                    return receipts[index].clone();
                 }
             }
         }

@@ -15,7 +15,7 @@ pub(super) async fn finalize_bridging() {
     if STATE.with_borrow(|s| !s.ledger_verified) {
         return;
     }
-    if STATE.with_borrow(|s| !s.icp_collected_fees_migrated) {
+    if !pending::secondary_index_ready() || STATE.with_borrow(|s| !s.icp_collected_fees_migrated) {
         schedule_finalize(Duration::from_secs(3));
         return;
     }
@@ -239,20 +239,6 @@ pub(super) async fn finalize_bridging() {
                     };
                     task.payout_attempt = task.payout_attempt.or(live.payout_attempt);
                     task.ledger = task.ledger.or(live.ledger);
-                    let was_expired_evm = matches!(
-                        (&task.to, task.payout_resolution),
-                        (BridgeTarget::Evm(_), Some(PayoutResolution::Expired))
-                    );
-                    if was_expired_evm && let BridgeTarget::Evm(chain) = &task.to {
-                        let est = STATE.with_borrow(|s| {
-                            let (_, gp, tip) =
-                                s.evm_latest_gas.get(chain).copied().unwrap_or_default();
-                            let bumped = bump_priority_fee(tip).unwrap_or(tip);
-                            let max_fee = calculate_max_fee_per_gas(gp, bumped).unwrap_or(gp);
-                            u128::from(s.chain_erc20_gas_limit(chain)).saturating_mul(max_fee)
-                        });
-                        budget::refund_gas(chain, est, task.payout_started_at);
-                    }
                     conclude_payout_attempt(&mut task);
 
                     if task.has_transient_error() {
@@ -582,10 +568,10 @@ fn conclude_payout_attempt(task: &mut BridgeLog) {
     let Some(id) = task.payout_attempt else {
         return;
     };
-    let rejected = journal::get(id).filter(|e| matches!(e.phase, journal::Phase::Rejected(_)));
-    if task.payout_resolution.is_none()
-        && let Some(entry) = rejected
-    {
+    let Some(entry) = journal::get(id) else {
+        return;
+    };
+    if task.payout_resolution.is_none() && matches!(entry.phase, journal::Phase::Rejected(_)) {
         if journal::signature_refused(&entry) {
             // Nothing was signed, so nothing can land: close the intent,
             // and a later round signs afresh once the task's transient
@@ -600,6 +586,11 @@ fn conclude_payout_attempt(task: &mut BridgeLog) {
     }
     match task.payout_resolution {
         Some(PayoutResolution::Expired) => {
+            if let BridgeTarget::Evm(chain) = &task.to
+                && let Some((at, cost)) = entry.gas_reservation
+            {
+                budget::refund_gas(chain, cost, at);
+            }
             journal::failed(
                 id,
                 "transaction is provably expired or replaced".into(),
@@ -615,6 +606,23 @@ fn conclude_payout_attempt(task: &mut BridgeLog) {
         Some(PayoutResolution::Failed) => {
             journal::failed(id, task.error.clone().unwrap_or_default(), false, false);
             journal::handled(id);
+            if entry.batch_payout
+                && matches!(entry.phase, journal::Phase::Signed)
+                && task.payout_in_flight()
+            {
+                // An on-chain revert is atomic. Retire the shared transaction, then
+                // retry each leg on its own so one invalid recipient cannot block the rest.
+                mark_batch_fallback(task.task_id);
+                task.to_tx = None;
+                task.to_meta = None;
+                task.payout_attempt = None;
+                task.payout_started_at = 0;
+                task.payout_mined = None;
+                task.payout_resolution = None;
+                task.error = None;
+                task.error_chain = None;
+                task.stuck = false;
+            }
         }
         Some(PayoutResolution::Incomplete) => {
             journal::failed(id, task.error.clone().unwrap_or_default(), true, false);
@@ -1204,13 +1212,15 @@ async fn check_evm_tx(
                 )
             };
             if !confirmed {
-                cache_mined_receipt(chain, raw_hash, receipt);
+                if receipt.block_hash.is_some() {
+                    cache_mined_receipt(chain, raw_hash, receipt);
+                }
                 return Ok(TxStatus::Mined {
                     block_number,
                     chain_height,
                 });
             }
-            if replicate_final && receipt.succeeded() {
+            if replicate_final || (replicate_dead && !receipt.succeeded()) {
                 let required_height = if client.max_confirmations == 0 {
                     block_number
                 } else {
@@ -1308,7 +1318,19 @@ async fn check_sol_tx(
             }
             Ok(TxStatus::Confirmed(()))
         }
-        SolTxStatus::Failed(err) => Ok(TxStatus::Failed(format!("failed on chain: {err}"))),
+        SolTxStatus::Failed(err) => {
+            if (replicate_final || replicate_dead)
+                && !matches!(
+                    client
+                        .get_signature_status_replicated(&signature, 0)
+                        .await?,
+                    SolTxStatus::Failed(_)
+                )
+            {
+                return Ok(TxStatus::Pending { seen: true });
+            }
+            Ok(TxStatus::Failed(format!("failed on chain: {err}")))
+        }
         SolTxStatus::Landed => Ok(TxStatus::Pending { seen: true }),
         SolTxStatus::Unknown => {
             if now_ms.saturating_sub(since_ms) >= ABSENCE_PROOF_WINDOW_MS {
@@ -1386,6 +1408,51 @@ mod tests {
             deadline: TxDeadline::Nonce(3),
             validity: None,
         }
+    }
+
+    #[test]
+    fn batch_expiry_refunds_the_original_reservation_once_and_reverts_retry_singly() {
+        let at = now_ms();
+        budget::reserve_gas("ETH", 900, at, 1_000).unwrap();
+        for (i, resolution) in [
+            PayoutResolution::Expired,
+            PayoutResolution::Expired,
+            PayoutResolution::Failed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut task = crate::store::tests::log(
+                Principal::from_slice(&[42]),
+                BridgeTarget::Icp,
+                BridgeTarget::Evm("ETH".into()),
+                BridgeTx::Icp(true, i as u64),
+            );
+            task.task_id = pending::next_id();
+            let mut op = journal::create(task.user, journal::Purpose::Payout(task.task_id), at);
+            op.phase = journal::Phase::Signed;
+            op.batch_payout = true;
+            op.gas_reservation = match i {
+                0 => Some((at, 200)),
+                2 => Some((at, 300)),
+                _ => None,
+            };
+            journal::put(&mut op);
+            task.payout_attempt = Some(op.id);
+            task.payout_resolution = Some(resolution);
+            if resolution == PayoutResolution::Failed {
+                task.to_tx = Some(BridgeTx::Evm(false, [42; 32].into()));
+                task.stuck = true;
+            }
+            conclude_payout_attempt(&mut task);
+            assert!(journal::get(op.id).unwrap().handled);
+            assert!(task.to_tx.is_none() && task.payout_attempt.is_none() && !task.stuck);
+            if resolution == PayoutResolution::Failed {
+                assert!(is_batch_fallback(task.task_id));
+            }
+        }
+        assert!(budget::reserve_gas("ETH", 301, at, 1_000).is_err());
+        assert!(budget::reserve_gas("ETH", 300, at, 1_000).is_ok());
     }
 
     #[test]
