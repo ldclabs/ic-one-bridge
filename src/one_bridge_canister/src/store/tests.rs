@@ -437,8 +437,9 @@ fn solana_tasks_share_the_lazy_batch() {
     assert!(mock.urls().is_empty());
     let statuses = futures::executor::block_on(futures::future::join_all(
         context
-            .sol_signatures
+            .sol_chunks
             .iter()
+            .flat_map(|(sigs, _)| sigs.iter())
             .map(|signature| context.sol_status(signature, &client)),
     ));
     assert_eq!(statuses, vec![Ok(SolTxStatus::Unknown); 3]);

@@ -1,6 +1,18 @@
 // [Account](https://github.com/dfinity/ICRC-1/blob/main/standards/ICRC-3/README.md#value)
 // representation of ledgers supporting the ICRC-1 standard.
 type Account = record { owner : principal; subaccount : opt blob };
+// Additive read-only view returned by `bridge_config()`, preserving `StateInfo`
+// schema compatibility with v0.6.1.
+type BridgeConfigInfo = record {
+  evm_routers : vec record { text; EvmRouterConfig };
+  sol_config : SolConfig;
+  paid_bridge_requests_per_hour : nat32;
+  chain_configs : vec record { text; ChainConfig };
+  paid_bridge_requests_per_user_hour : nat32;
+  chain_error_rounds : vec record { text; nat64 };
+  security_config : SecurityConfig;
+  wallet_transfer_policy : WalletTransferPolicy;
+};
 type BridgeLog = record {
   id : opt nat64;
   to : BridgeTarget;
@@ -32,6 +44,14 @@ type BridgeTx = variant {
   Sol : record { bool; blob };
 };
 type CanisterArgs = variant { Upgrade : UpgradeArgs; Init : InitArgs };
+// Per-EVM-chain tuning parameters. All fields are optional overrides over
+// chain-ID-inferred defaults.
+type ChainConfig = record {
+  finality_poll_ms : opt nat64;
+  erc20_gas_limit : opt nat64;
+  nonce_window : opt nat8;
+  block_time_ms : opt nat64;
+};
 type DepositPlan = record {
   to : BridgeTarget;
   fee : nat;
@@ -47,6 +67,9 @@ type EvmFeeLimits = record {
   max_fee_per_gas : nat;
   max_transaction_fee : nat;
 };
+// Optional immutable `OneBridgeRouter` contract per EVM chain for batched
+// payouts (`batchTransfer`) and direct deposits (`deposit` + `claim_deposit`).
+type EvmRouterConfig = record { batch_payout_max : nat8; router : text };
 type InitArgs = record {
   resource_limits : opt ResourceLimits;
   min_threshold_to_bridge : nat;
@@ -125,15 +148,28 @@ type ResourceLimits = record {
   max_active_requests : nat32;
 };
 type Result = variant { Ok; Err : text };
-type Result_1 = variant { Ok : BridgeLog; Err : text };
-type Result_2 = variant { Ok : BridgeTx; Err : text };
-type Result_3 = variant { Ok : record { text; text }; Err : text };
-type Result_4 = variant { Ok : nat64; Err : text };
-type Result_5 = variant { Ok : text; Err : text };
+type Result_1 = variant { Ok : text; Err : text };
+type Result_2 = variant { Ok : BridgeLog; Err : text };
+type Result_3 = variant { Ok : BridgeTx; Err : text };
+type Result_4 = variant { Ok : record { text; text }; Err : text };
+type Result_5 = variant { Ok : nat64; Err : text };
 type Result_6 = variant { Ok : blob; Err : text };
 type Result_7 = variant { Ok : vec BridgeLog; Err : text };
 type Result_8 = variant { Ok : StateInfo; Err : text };
 type Result_9 = variant { Ok : vec OperationInfo; Err : text };
+// Hybrid replicated HTTPS outcall policy: routine polling stays single-replica
+// for low cost, while final deposit confirmations (at or above threshold) and
+// dead-payout proofs run with full subnet consensus (`is_replicated = true`).
+type SecurityConfig = record {
+  replicate_dead_payout_check : bool;
+  replicated_deposit_threshold : opt nat;
+};
+// Solana compute-budget priority fee & multi-instruction batch payout config.
+type SolConfig = record {
+  priority_fee_micro_lamports : nat64;
+  batch_payout_max : nat8;
+  compute_unit_limit : nat32;
+};
 type SolValidity = record {
   blockhash : text;
   // Diagnostic only. Expiry is established for the actual blockhash.
@@ -229,11 +265,25 @@ type UpgradeArgs = record {
   token_ledger : opt principal;
   token_logo : opt text;
   token_name : opt text;
+  clear_governance_canister : opt bool;
+};
+// Separate quota & optional fee policy for ad-hoc user wallet transfer helpers
+// (`erc20_transfer*`, `evm_transfer_tx`, `spl_transfer_tx`, `sol_transfer_tx`).
+type WalletTransferPolicy = record {
+  requests_per_user_hour : nat32;
+  cycles_fee : nat;
+  requests_per_hour : nat32;
+  token_fee : nat;
+  cooldown_secs : nat64;
 };
 service : (opt CanisterArgs) -> {
   admin_add_bridges : (vec principal) -> (Result);
   admin_add_evm_contract : (text, nat64, text) -> (Result);
   admin_add_svm_contract : (text) -> (Result);
+  // Signs and broadcasts an ERC-20 `approve(router, amount)` transaction from
+  // the bridge EOA for the chain's configured `OneBridgeRouter` (required once
+  // before batched `batchTransfer` payouts can execute).
+  admin_approve_evm_router : (text, nat) -> (Result_1);
   // Removes a stuck bridging task from the pending queue and archives it with its
   // error preserved, unblocking the chains it references.
   // 
@@ -241,14 +291,14 @@ service : (opt CanisterArgs) -> {
   // the totals, and settling with the user is up to the administrator — prefer
   // `admin_retry_bridging_task` with a refund target. A task whose payout is
   // broadcast but not confirmed is refused unless `force` is set.
-  admin_close_bridging_task : (BridgeTx, opt bool) -> (Result_1);
+  admin_close_bridging_task : (BridgeTx, opt bool) -> (Result_2);
   // Withdraws collected fees under the existing ICP-origin income ceiling.
   // Ledger transfer fees are paid directly by the bridge account.
-  admin_collect_fees : (principal, nat) -> (Result_2);
+  admin_collect_fees : (principal, nat) -> (Result_3);
   // Fetches whichever of the subnet master keys the canister is still
   // missing, and returns the bridge's EVM and Solana addresses. Bridging that
   // needs a missing key is refused until it is there.
-  admin_init_public_keys : () -> (Result_3);
+  admin_init_public_keys : () -> (Result_4);
   admin_operations : (principal, nat32, opt nat64) -> (vec OperationInfo) query;
   admin_recheck_task : (BridgeTx) -> (Result);
   admin_remove_bridges : (vec principal) -> (Result);
@@ -262,7 +312,7 @@ service : (opt CanisterArgs) -> {
   // Once `error_rounds` reaches its limit, new tasks are refused and the rounds
   // slow to an hourly cooldown that lifts the pause by itself after a clean
   // round. Use this to lift it right away once the cause has been dealt with.
-  admin_restart_bridging : () -> (Result_4);
+  admin_restart_bridging : () -> (Result_5);
   // Drops the outgoing transaction and the error of a stuck bridging task so
   // the next finalization round pays it out afresh, optionally somewhere else.
   // 
@@ -275,30 +325,42 @@ service : (opt CanisterArgs) -> {
   // transaction whose blockhash expired without landing). Retrying a payout that
   // did go through pays the recipient twice.
   admin_retry_bridging_task : (BridgeTx, opt BridgeTarget, opt text) -> (
-      Result_1,
+      Result_2,
     );
+  admin_set_chain_config : (text, ChainConfig) -> (Result);
   admin_set_evm_fee_limits : (text, EvmFeeLimits) -> (Result);
   // Sets the RPC providers of an EVM chain and when a transaction on it counts
   // as final: after `max_confirmations` blocks, or, when it is `0`, once the
   // chain's own `finalized` block tag has passed it. The tag is the safer
   // choice on every chain that supports it.
   admin_set_evm_providers : (text, nat64, vec text) -> (Result);
+  admin_set_evm_router : (text, opt EvmRouterConfig) -> (Result);
   // These URLs are intentionally published for browser balance reads. Use only
   // anonymous official endpoints; private core RPC URLs remain separate.
   admin_set_public_providers : (text, vec text) -> (Result);
   admin_set_resource_limits : (ResourceLimits) -> (Result);
+  admin_set_security_config : (SecurityConfig) -> (Result);
+  admin_set_sol_config : (SolConfig) -> (Result);
   admin_set_svm_providers : (vec text) -> (Result);
-  bridge : (text, text, nat, opt text) -> (Result_2);
-  bridge_with_id : (text, text, nat, opt text, blob) -> (Result_2);
+  admin_set_wallet_transfer_policy : (WalletTransferPolicy) -> (Result);
+  bridge : (text, text, nat, opt text) -> (Result_3);
+  bridge_config : () -> (BridgeConfigInfo) query;
+  bridge_with_id : (text, text, nat, opt text, blob) -> (Result_3);
   cancel_operation : (nat64) -> (Result);
-  erc20_transfer : (text, text, nat) -> (Result_5);
-  erc20_transfer_tx : (text, text, nat) -> (Result_5);
-  evm_address : (opt principal) -> (Result_5) query;
+  // Claims a finalized direct deposit sent straight to the bridge address
+  // (`OneBridgeRouter.deposit` on EVM, or SPL transfer + `1bridge:` Memo on
+  // Solana) with zero deposit-side threshold signatures.
+  claim_deposit : (text, text, opt text, opt text) -> (Result_3);
+  erc20_transfer : (text, text, nat) -> (Result_1);
+  erc20_transfer_tx : (text, text, nat) -> (Result_1);
+  evm_address : (opt principal) -> (Result_1) query;
+  // Authorized `sub_bridges` supply their own threshold-signing cycles, so this
+  // endpoint is isolated from the public subsidized rate limit.
   evm_sign : (blob) -> (Result_6);
-  evm_transfer_tx : (text, text, nat) -> (Result_5);
+  evm_transfer_tx : (text, text, nat) -> (Result_1);
   finalized_logs : (nat32, opt nat64) -> (Result_7) query;
   info : () -> (Result_8) query;
-  my_bridge_log : (BridgeTx) -> (Result_1) query;
+  my_bridge_log : (BridgeTx) -> (Result_2) query;
   my_finalized_logs : (nat32, opt nat64) -> (Result_7) query;
   my_operations : (nat32, opt nat64) -> (Result_9) query;
   my_pending_logs : () -> (Result_7) query;
@@ -308,37 +370,45 @@ service : (opt CanisterArgs) -> {
   pending_logs_page : (nat32, opt nat64) -> (Result_7) query;
   recheck_task : (BridgeTx) -> (Result);
   // Deprecated: the same as `resume_operation`, kept for older clients.
-  resume_deposit : (nat64) -> (Result_2);
-  resume_operation : (nat64) -> (Result_2);
-  sol_transfer_tx : (text, nat64) -> (Result_5);
-  spl_transfer_tx : (text, nat) -> (Result_5);
-  svm_address : (opt principal) -> (Result_5) query;
-  validate_admin_add_bridges : (vec principal) -> (Result_5);
-  validate_admin_add_evm_contract : (text, nat64, text) -> (Result_5);
-  validate_admin_add_svm_contract : (text) -> (Result_5);
-  validate_admin_close_bridging_task : (BridgeTx, opt bool) -> (Result_5);
-  validate_admin_collect_fees : (principal, nat) -> (Result_5);
-  validate_admin_init_public_keys : () -> (Result_5);
-  validate_admin_recheck_task : (BridgeTx) -> (Result_5);
-  validate_admin_remove_bridges : (vec principal) -> (Result_5);
+  resume_deposit : (nat64) -> (Result_3);
+  resume_operation : (nat64) -> (Result_3);
+  sol_transfer_tx : (text, nat64) -> (Result_1);
+  spl_transfer_tx : (text, nat) -> (Result_1);
+  svm_address : (opt principal) -> (Result_1) query;
+  validate_admin_add_bridges : (vec principal) -> (Result_1);
+  validate_admin_add_evm_contract : (text, nat64, text) -> (Result_1);
+  validate_admin_add_svm_contract : (text) -> (Result_1);
+  validate_admin_approve_evm_router : (text, nat) -> (Result_1);
+  validate_admin_close_bridging_task : (BridgeTx, opt bool) -> (Result_1);
+  validate_admin_collect_fees : (principal, nat) -> (Result_1);
+  validate_admin_init_public_keys : () -> (Result_1);
+  validate_admin_recheck_task : (BridgeTx) -> (Result_1);
+  validate_admin_remove_bridges : (vec principal) -> (Result_1);
   validate_admin_resolve_legacy_payout : (
       BridgeTx,
       nat64,
       Resolution,
       text,
-    ) -> (Result_5);
+    ) -> (Result_1);
   validate_admin_resolve_operation : (nat64, nat64, Resolution, text) -> (
-      Result_5,
+      Result_1,
     );
-  validate_admin_restart_bridging : () -> (Result_5);
+  validate_admin_restart_bridging : () -> (Result_1);
   validate_admin_retry_bridging_task : (
       BridgeTx,
       opt BridgeTarget,
       opt text,
-    ) -> (Result_5);
-  validate_admin_set_evm_fee_limits : (text, EvmFeeLimits) -> (Result_5);
-  validate_admin_set_evm_providers : (text, nat64, vec text) -> (Result_5);
-  validate_admin_set_public_providers : (text, vec text) -> (Result_5);
-  validate_admin_set_resource_limits : (ResourceLimits) -> (Result_5);
-  validate_admin_set_svm_providers : (vec text) -> (Result_5);
+    ) -> (Result_1);
+  validate_admin_set_chain_config : (text, ChainConfig) -> (Result_1);
+  validate_admin_set_evm_fee_limits : (text, EvmFeeLimits) -> (Result_1);
+  validate_admin_set_evm_providers : (text, nat64, vec text) -> (Result_1);
+  validate_admin_set_evm_router : (text, opt EvmRouterConfig) -> (Result_1);
+  validate_admin_set_public_providers : (text, vec text) -> (Result_1);
+  validate_admin_set_resource_limits : (ResourceLimits) -> (Result_1);
+  validate_admin_set_security_config : (SecurityConfig) -> (Result_1);
+  validate_admin_set_sol_config : (SolConfig) -> (Result_1);
+  validate_admin_set_svm_providers : (vec text) -> (Result_1);
+  validate_admin_set_wallet_transfer_policy : (WalletTransferPolicy) -> (
+      Result_1,
+    );
 }

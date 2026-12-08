@@ -16,6 +16,11 @@ fn info() -> Result<store::StateInfo, String> {
 }
 
 #[ic_cdk::query]
+fn bridge_config() -> store::BridgeConfigInfo {
+    store::state::bridge_config()
+}
+
+#[ic_cdk::query]
 fn evm_address(user: Option<Principal>) -> Result<String, String> {
     let user = user.unwrap_or_else(ic_cdk::api::msg_caller);
     check_auth(&user)?;
@@ -73,7 +78,7 @@ fn finalized_logs(take: u32, prev: Option<u64>) -> Result<Vec<store::BridgeLog>,
     Ok(rt)
 }
 
-#[ic_cdk::update(guard = "admit_request")]
+#[ic_cdk::update]
 async fn bridge(
     from_chain: String,
     to_chain: String,
@@ -84,11 +89,26 @@ async fn bridge(
     store::state::bridge(from_chain, to_chain, icp_amount, to, caller, now_ms()).await
 }
 
-#[ic_cdk::update(guard = "admit_request")]
+/// Claims a finalized direct deposit sent straight to the bridge address
+/// (`OneBridgeRouter.deposit` on EVM, or SPL transfer + `1bridge:` Memo on
+/// Solana) with zero deposit-side threshold signatures.
+#[ic_cdk::update(guard = "check_subsidized_request")]
+async fn claim_deposit(
+    from_chain: String,
+    tx_id: String,
+    to_chain: Option<String>,
+    to: Option<String>,
+) -> Result<store::BridgeTx, String> {
+    let caller = msg_caller()?;
+    store::state::claim_deposit(from_chain, tx_id, to_chain, to, caller, now_ms()).await
+}
+
+#[ic_cdk::update(guard = "check_wallet_transfer_request")]
 async fn erc20_transfer_tx(chain: String, to: String, icp_amount: u128) -> Result<String, String> {
     let to_addr = parse_evm_address(&to)?;
     let caller = msg_caller()?;
     let _signing = store::acquire_active_bridge_user(caller)?;
+    store::state::charge_wallet_transfer(caller).await?;
     let signed_tx = store::state::build_erc20_transfer_tx(
         &chain,
         &caller,
@@ -101,11 +121,12 @@ async fn erc20_transfer_tx(chain: String, to: String, icp_amount: u128) -> Resul
     store::state::evm_raw_hex(&signed_tx.meta)
 }
 
-#[ic_cdk::update(guard = "admit_request")]
+#[ic_cdk::update(guard = "check_wallet_transfer_request")]
 async fn erc20_transfer(chain: String, to: String, icp_amount: u128) -> Result<String, String> {
     let to_addr = parse_evm_address(&to)?;
     let caller = msg_caller()?;
     let _signing = store::acquire_active_bridge_user(caller)?;
+    store::state::charge_wallet_transfer(caller).await?;
     let signed_tx = store::state::build_erc20_transfer_tx(
         &chain,
         &caller,
@@ -122,11 +143,15 @@ async fn erc20_transfer(chain: String, to: String, icp_amount: u128) -> Result<S
     Ok(B256::from(*hash).to_string())
 }
 
-#[ic_cdk::update(guard = "admit_request")]
+#[ic_cdk::update(guard = "check_wallet_transfer_request")]
 async fn evm_transfer_tx(chain: String, to: String, evm_amount: u128) -> Result<String, String> {
     let to_addr = parse_evm_address(&to)?;
+    if evm_amount == 0 {
+        return Err("amount must be greater than 0".to_string());
+    }
     let caller = msg_caller()?;
     let _signing = store::acquire_active_bridge_user(caller)?;
+    store::state::charge_wallet_transfer(caller).await?;
     let signed_tx = store::state::build_evm_transfer_tx(
         &chain,
         &caller,
@@ -139,27 +164,34 @@ async fn evm_transfer_tx(chain: String, to: String, evm_amount: u128) -> Result<
     store::state::evm_raw_hex(&signed_tx.meta)
 }
 
-#[ic_cdk::update(guard = "admit_request")]
+#[ic_cdk::update(guard = "check_wallet_transfer_request")]
 async fn spl_transfer_tx(to: String, icp_amount: u128) -> Result<String, String> {
     let to_addr = Pubkey::from_str(&to).map_err(|err| format!("invalid to address: {}", err))?;
     let caller = msg_caller()?;
     let _signing = store::acquire_active_bridge_user(caller)?;
+    store::state::charge_wallet_transfer(caller).await?;
     let signed_tx =
         store::state::build_spl_transfer_tx(&caller, &to_addr, icp_amount, Funding::Verify).await?;
     Ok(store::state::svm_raw(&signed_tx.meta)?.to_base64())
 }
 
-#[ic_cdk::update(guard = "admit_request")]
+#[ic_cdk::update(guard = "check_wallet_transfer_request")]
 async fn sol_transfer_tx(to: String, sol_amount: u64) -> Result<String, String> {
     let to_addr = Pubkey::from_str(&to).map_err(|err| format!("invalid to address: {}", err))?;
+    if sol_amount == 0 {
+        return Err("amount must be greater than 0".to_string());
+    }
     let caller = msg_caller()?;
     let _signing = store::acquire_active_bridge_user(caller)?;
+    store::state::charge_wallet_transfer(caller).await?;
     let signed_tx =
         store::state::build_sol_transfer_tx(&caller, &to_addr, sol_amount, Funding::Verify).await?;
     Ok(store::state::svm_raw(&signed_tx.meta)?.to_base64())
 }
 
-#[ic_cdk::update(guard = "admit_request")]
+/// Authorized `sub_bridges` supply their own threshold-signing cycles, so this
+/// endpoint is isolated from the public subsidized rate limit.
+#[ic_cdk::update]
 async fn evm_sign(message_hash: ByteBuf) -> Result<ByteBuf, String> {
     let caller = msg_caller()?;
     if message_hash.len() != 32 {
@@ -170,14 +202,14 @@ async fn evm_sign(message_hash: ByteBuf) -> Result<ByteBuf, String> {
     Ok(sig.into())
 }
 
-fn admit_request() -> Result<(), String> {
+fn check_subsidized_request() -> Result<(), String> {
     let caller = msg_caller()?;
-    if ic_cdk::api::is_controller(&caller)
-        || store::state::with(|s| s.governance_canister == Some(caller))
-    {
-        return Ok(());
-    }
-    store::budget::admit(caller)
+    store::budget::check_admit(caller, store::budget::QuotaKind::Subsidized)
+}
+
+fn check_wallet_transfer_request() -> Result<(), String> {
+    let caller = msg_caller()?;
+    store::budget::check_admit(caller, store::budget::QuotaKind::WalletTransfer)
 }
 
 #[ic_cdk::query]
@@ -207,7 +239,7 @@ fn my_operations(take: u32, before: Option<u64>) -> Result<Vec<store::OperationI
     ))
 }
 
-#[ic_cdk::update(guard = "admit_request")]
+#[ic_cdk::update]
 async fn bridge_with_id(
     from_chain: String,
     to_chain: String,
@@ -228,12 +260,12 @@ async fn bridge_with_id(
 }
 
 /// Deprecated: the same as `resume_operation`, kept for older clients.
-#[ic_cdk::update(guard = "admit_request")]
+#[ic_cdk::update]
 async fn resume_deposit(operation_id: u64) -> Result<store::BridgeTx, String> {
     store::state::resume_operation(operation_id, msg_caller()?).await
 }
 
-#[ic_cdk::update(guard = "admit_request")]
+#[ic_cdk::update]
 async fn resume_operation(id: u64) -> Result<store::BridgeTx, String> {
     store::state::resume_operation(id, msg_caller()?).await
 }
@@ -242,7 +274,7 @@ fn cancel_operation(id: u64) -> Result<(), String> {
     store::state::cancel_operation(id, msg_caller()?)
 }
 
-#[ic_cdk::update(guard = "admit_request")]
+#[ic_cdk::update(guard = "check_subsidized_request")]
 fn recheck_task(from_tx: store::BridgeTx) -> Result<(), String> {
     store::state::recheck_task(&from_tx, msg_caller()?, false)
 }

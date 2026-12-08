@@ -104,7 +104,25 @@ const MAX_ERROR_ROUNDS: u64 = 42;
 const ERROR_COOLDOWN_SECS: u64 = 60 * 60;
 
 /// How many pending tasks a round works on at once.
-const ROUND_TASK_LIMIT: usize = 3;
+const ROUND_TASK_LIMIT: usize = 24;
+
+/// Maximum recoverable journal operations attempted concurrently per round.
+const ROUND_RECOVERY_LIMIT: usize = 4;
+
+/// Maximum Solana signatures requested inside one `getSignatureStatuses` call.
+const SOL_STATUS_BATCH_SIZE: usize = 24;
+
+/// Maximum EVM transaction receipts packed into one JSON-RPC batch POST.
+const EVM_RECEIPT_BATCH_SIZE: usize = 8;
+
+/// Minimum concurrent transient-error tasks required to gate new requests on a chain.
+const CHAIN_ERROR_GATE_THRESHOLD: usize = 3;
+
+/// TTL for a validated Solana recent blockhash shared across concurrent txs.
+const SOL_BLOCKHASH_CACHE_TTL_MS: u64 = 15_000;
+
+/// TTL for cached Solana rent-exemption minimum balance.
+const SOL_RENT_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Delay before the round that follows one that trapped.
 const ROUND_TRAP_RETRY_SECS: u64 = 30;
@@ -165,8 +183,9 @@ pub fn validate_erc20_gas_limit(gas_limit: u64) -> Result<(), String> {
 
 mod model;
 pub use model::{
-    BridgeLog, BridgeLogLocal, BridgeTarget, BridgeTx, LogRuntime, PayoutResolution, State,
-    StateInfo, TxDeadline, TxMeta,
+    BridgeConfigInfo, BridgeLog, BridgeLogLocal, BridgeTarget, BridgeTx, ChainConfig,
+    EvmRouterConfig, LogRuntime, PayoutResolution, SecurityConfig, SolConfig, State, StateInfo,
+    TxDeadline, TxMeta, WalletTransferPolicy,
 };
 
 /// Key of the per-user archive index: a user, then one of their log ids.
@@ -257,6 +276,184 @@ thread_local! {
     static BRIDGE_LOGS: RefCell<StableLog<BridgeLogLocal, Memory, Memory>> = RefCell::new(
         StableLog::init(memory(mem::BRIDGE_LOGS_INDEX), memory(mem::BRIDGE_LOGS_DATA))
     );
+
+    /// Short-TTL cross-round EVM chain-height cache: `(chain, tag) -> (height, fetched_at_ms)`.
+    static EVM_BLOCK_TTL_CACHE: RefCell<HashMap<(String, BlockTag), (u64, u64)>> = RefCell::new(HashMap::new());
+    /// Bounded cache of agreed, unfinalized EVM receipts so tasks waiting for
+    /// confirmations skip re-fetching `eth_getTransactionReceipt` every round.
+    static MINED_RECEIPTS: RefCell<HashMap<(String, [u8; 32]), EvmReceipt>> = RefCell::new(HashMap::new());
+    /// Per-chain async mutex deduplicating concurrent stale `evm_latest_gas` refreshes.
+    static EVM_GAS_LOCKS: RefCell<HashMap<String, Rc<futures::lock::Mutex<()>>>> = RefCell::new(HashMap::new());
+    /// Per-chain async mutex serializing bridge EVM payout nonce allocation so
+    /// pipelined nonces never collide.
+    static EVM_NONCE_LOCKS: RefCell<HashMap<String, Rc<futures::lock::Mutex<()>>>> = RefCell::new(HashMap::new());
+    /// Cached validated Solana recent blockhash shared across concurrent txs.
+    static SOL_BLOCKHASH_CACHE: RefCell<Option<(crate::svm::LatestBlockhash, u64)>> = const { RefCell::new(None) };
+    static SOL_BLOCKHASH_LOCK: RefCell<Rc<futures::lock::Mutex<()>>> = RefCell::new(Rc::new(futures::lock::Mutex::new(())));
+    /// Once the bridge's own Solana ATA is known to exist, deposits skip the
+    /// 2-outcall `account_exists` check forever.
+    static BRIDGE_SOL_ATA_EXISTS: Cell<bool> = const { Cell::new(false) };
+    /// Cached `getMinimumBalanceForRentExemption(size) -> (lamports, fetched_at_ms)`.
+    static SOL_RENT_CACHE: RefCell<HashMap<u64, (u64, u64)>> = RefCell::new(HashMap::new());
+    /// Tasks whose prior batched payout failed or expired fall back to single-tx retry.
+    static BATCH_FALLBACK_TASKS: RefCell<BTreeSet<u64>> = const { RefCell::new(BTreeSet::new()) };
+    /// Nonces reserved by in-flight bridge EVM payout signers before `to_meta` is committed.
+    static RESERVED_EVM_NONCES: RefCell<HashMap<String, BTreeSet<u64>>> = RefCell::new(HashMap::new());
+    /// Count of active `evm_sign` sub-bridge calls for concurrency accounting.
+    static ACTIVE_SUB_BRIDGE_SIGNS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub fn clear_evm_caches(chain: &str) {
+    EVM_BLOCK_TTL_CACHE.with_borrow_mut(|c| c.retain(|(k, _), _| k != chain));
+    MINED_RECEIPTS.with_borrow_mut(|c| c.retain(|(k, _), _| k != chain));
+}
+
+pub fn clear_svm_caches() {
+    SOL_BLOCKHASH_CACHE.with_borrow_mut(|c| *c = None);
+    SOL_RENT_CACHE.with_borrow_mut(HashMap::clear);
+    BRIDGE_SOL_ATA_EXISTS.set(false);
+}
+
+fn cache_mined_receipt(chain: &str, hash: [u8; 32], receipt: EvmReceipt) {
+    MINED_RECEIPTS.with_borrow_mut(|cache| {
+        if cache.len() >= 2048 && !cache.contains_key(&(chain.to_string(), hash)) {
+            cache.clear();
+        }
+        cache.insert((chain.to_string(), hash), receipt);
+    });
+}
+
+fn get_cached_mined_receipt(chain: &str, hash: [u8; 32]) -> Option<EvmReceipt> {
+    MINED_RECEIPTS.with_borrow(|cache| cache.get(&(chain.to_string(), hash)).cloned())
+}
+
+fn evict_mined_receipt(chain: &str, hash: [u8; 32]) {
+    MINED_RECEIPTS.with_borrow_mut(|cache| {
+        cache.remove(&(chain.to_string(), hash));
+    });
+}
+
+fn evm_gas_lock(chain: &str) -> Rc<futures::lock::Mutex<()>> {
+    EVM_GAS_LOCKS.with_borrow_mut(|locks| {
+        locks
+            .entry(chain.to_string())
+            .or_insert_with(|| Rc::new(futures::lock::Mutex::new(())))
+            .clone()
+    })
+}
+
+fn evm_nonce_lock(chain: &str) -> Rc<futures::lock::Mutex<()>> {
+    EVM_NONCE_LOCKS.with_borrow_mut(|locks| {
+        locks
+            .entry(chain.to_string())
+            .or_insert_with(|| Rc::new(futures::lock::Mutex::new(())))
+            .clone()
+    })
+}
+
+struct ReservedNonceGuard {
+    chain: String,
+    nonce: u64,
+}
+impl Drop for ReservedNonceGuard {
+    fn drop(&mut self) {
+        RESERVED_EVM_NONCES.with_borrow_mut(|map| {
+            if let Some(set) = map.get_mut(&self.chain) {
+                set.remove(&self.nonce);
+                if set.is_empty() {
+                    map.remove(&self.chain);
+                }
+            }
+        });
+    }
+}
+
+fn reserve_evm_nonce(chain: &str, nonce: u64) -> ReservedNonceGuard {
+    RESERVED_EVM_NONCES.with_borrow_mut(|map| {
+        map.entry(chain.to_string()).or_default().insert(nonce);
+    });
+    ReservedNonceGuard {
+        chain: chain.to_string(),
+        nonce,
+    }
+}
+
+fn max_reserved_evm_nonce(chain: &str) -> Option<u64> {
+    RESERVED_EVM_NONCES.with_borrow(|map| map.get(chain).and_then(|s| s.last().copied()))
+}
+
+fn mark_batch_fallback(task_id: u64) {
+    BATCH_FALLBACK_TASKS.with_borrow_mut(|set| {
+        if set.len() >= 4096 {
+            set.clear();
+        }
+        set.insert(task_id);
+    });
+}
+
+fn is_batch_fallback(task_id: u64) -> bool {
+    BATCH_FALLBACK_TASKS.with_borrow(|set| set.contains(&task_id))
+}
+
+fn clear_batch_fallback(task_id: u64) {
+    BATCH_FALLBACK_TASKS.with_borrow_mut(|set| {
+        set.remove(&task_id);
+    });
+}
+
+struct SubBridgeSignGuard;
+impl Drop for SubBridgeSignGuard {
+    fn drop(&mut self) {
+        ACTIVE_SUB_BRIDGE_SIGNS.set(ACTIVE_SUB_BRIDGE_SIGNS.get().saturating_sub(1));
+    }
+}
+
+fn acquire_sub_bridge_sign() -> Result<SubBridgeSignGuard, String> {
+    let cur = ACTIVE_SUB_BRIDGE_SIGNS.get();
+    let cap = STATE.with_borrow(|s| s.resource_limits.max_active_requests as usize);
+    if cur >= cap {
+        return Err("too many active signing requests; retry later".into());
+    }
+    ACTIVE_SUB_BRIDGE_SIGNS.set(cur + 1);
+    Ok(SubBridgeSignGuard)
+}
+
+async fn cached_sol_blockhash(
+    client: &SvmClient<DefaultHttpOutcall>,
+) -> Result<crate::svm::LatestBlockhash, String> {
+    let now = now_ms();
+    if let Some((bh, fetched_at)) = SOL_BLOCKHASH_CACHE.with_borrow(Clone::clone)
+        && now.saturating_sub(fetched_at) < SOL_BLOCKHASH_CACHE_TTL_MS
+    {
+        return Ok(bh);
+    }
+    let lock = SOL_BLOCKHASH_LOCK.with_borrow(Clone::clone);
+    let _guard = lock.lock().await;
+    let now = now_ms();
+    if let Some((bh, fetched_at)) = SOL_BLOCKHASH_CACHE.with_borrow(Clone::clone)
+        && now.saturating_sub(fetched_at) < SOL_BLOCKHASH_CACHE_TTL_MS
+    {
+        return Ok(bh);
+    }
+    let bh = client.get_latest_blockhash().await?;
+    SOL_BLOCKHASH_CACHE.with_borrow_mut(|slot| {
+        *slot = Some((bh.clone(), now_ms()));
+    });
+    Ok(bh)
+}
+
+async fn cached_sol_rent(client: &SvmClient<DefaultHttpOutcall>, size: u64) -> Result<u64, String> {
+    let now = now_ms();
+    if let Some((lamports, fetched_at)) = SOL_RENT_CACHE.with_borrow(|m| m.get(&size).copied())
+        && now.saturating_sub(fetched_at) < SOL_RENT_CACHE_TTL_MS
+    {
+        return Ok(lamports);
+    }
+    let lamports = client.account_rent(size).await?;
+    SOL_RENT_CACHE.with_borrow_mut(|m| {
+        m.insert(size, (lamports, now_ms()));
+    });
+    Ok(lamports)
 }
 
 struct ScheduledFinalize {
@@ -400,9 +597,12 @@ enum TxStatus<C> {
     /// Not final. `seen` is whether any provider has it at all: one that
     /// nobody has can be broadcast again.
     Pending { seen: bool },
-    /// EVM: included in a block, not deep enough yet. Its nonce is spent, so
-    /// the sender can sign its next transaction.
-    Mined,
+    /// EVM: included in a block, not deep enough yet. Carries optional
+    /// `(block_number, observed_chain_height)` for precise poll scheduling.
+    Mined {
+        block_number: u64,
+        chain_height: u64,
+    },
     /// Executed successfully and deep enough in the chain.
     Confirmed(C),
     /// Executed and failed. It moved nothing, and it burned its fee.
@@ -562,17 +762,39 @@ async fn read_once<T: Clone>(
     result
 }
 
+type ReceiptBatchSlot = (Vec<TxHash>, ReadSlot<Vec<Option<EvmReceipt>>>);
+type SolStatusChunk = (Vec<String>, ReadSlot<Vec<SolTxStatus>>);
+
 #[derive(Clone, Default)]
 struct FinalizeContext {
     evm_blocks: BlockCache,
-    sol_signatures: Vec<String>,
-    sol_statuses: ReadSlot<Vec<SolTxStatus>>,
+    evm_receipt_batches: Rc<HashMap<String, Vec<ReceiptBatchSlot>>>,
+    sol_chunks: Rc<Vec<SolStatusChunk>>,
 }
 
 impl FinalizeContext {
     fn new(tasks: &[BridgeLog]) -> Self {
         let mut signatures = Vec::new();
+        let mut evm_by_chain: HashMap<String, Vec<TxHash>> = HashMap::new();
         for task in tasks {
+            if let (BridgeTarget::Evm(chain), BridgeTx::Evm(false, hash)) =
+                (&task.from, &task.from_tx)
+                && get_cached_mined_receipt(chain, **hash).is_none()
+            {
+                evm_by_chain
+                    .entry(chain.clone())
+                    .or_default()
+                    .push(TxHash::from(**hash));
+            }
+            if let (BridgeTarget::Evm(chain), Some(BridgeTx::Evm(false, hash))) =
+                (&task.to, &task.to_tx)
+                && get_cached_mined_receipt(chain, **hash).is_none()
+            {
+                evm_by_chain
+                    .entry(chain.clone())
+                    .or_default()
+                    .push(TxHash::from(**hash));
+            }
             for tx in [Some(&task.from_tx), task.to_tx.as_ref()]
                 .into_iter()
                 .flatten()
@@ -584,10 +806,49 @@ impl FinalizeContext {
         }
         signatures.sort();
         signatures.dedup();
-        Self {
-            sol_signatures: signatures,
-            ..Default::default()
+        let sol_chunks: Vec<_> = signatures
+            .chunks(SOL_STATUS_BATCH_SIZE)
+            .map(|chunk| (chunk.to_vec(), Rc::new(futures::lock::Mutex::new(None))))
+            .collect();
+        let mut evm_receipt_batches = HashMap::new();
+        for (chain, mut hashes) in evm_by_chain {
+            hashes.sort();
+            hashes.dedup();
+            let slots: Vec<_> = hashes
+                .chunks(EVM_RECEIPT_BATCH_SIZE)
+                .map(|chunk| (chunk.to_vec(), Rc::new(futures::lock::Mutex::new(None))))
+                .collect();
+            evm_receipt_batches.insert(chain, slots);
         }
+        Self {
+            evm_blocks: Rc::default(),
+            evm_receipt_batches: Rc::new(evm_receipt_batches),
+            sol_chunks: Rc::new(sol_chunks),
+        }
+    }
+
+    async fn evm_receipt<H: HttpOutcall>(
+        &self,
+        chain: &str,
+        tx_hash: &TxHash,
+        client: &EvmClient<H>,
+    ) -> Result<Option<EvmReceipt>, String> {
+        if let Some(chunks) = self.evm_receipt_batches.get(chain) {
+            for (hashes, slot) in chunks {
+                if let Ok(index) = hashes.binary_search(tx_hash) {
+                    if hashes.len() == 1 {
+                        return read_once(slot, async {
+                            Ok(vec![client.get_transaction_receipt(tx_hash).await?])
+                        })
+                        .await
+                        .map(|mut v| v.pop().flatten());
+                    }
+                    let receipts = read_once(slot, client.batch_get_receipts(hashes)).await?;
+                    return Ok(receipts.get(index).cloned().flatten());
+                }
+            }
+        }
+        client.get_transaction_receipt(tx_hash).await
     }
 
     async fn sol_status<H: HttpOutcall>(
@@ -595,23 +856,18 @@ impl FinalizeContext {
         signature: &str,
         client: &SvmClient<H>,
     ) -> Result<SolTxStatus, String> {
-        let Ok(index) = self
-            .sol_signatures
-            .binary_search_by(|value| value.as_str().cmp(signature))
-        else {
-            return client.get_signature_status(signature).await;
-        };
-        // Only Solana tasks wait for this batch. Other chains can settle while
-        // its providers are slow, and concurrent Solana tasks reuse the result.
-        let statuses = read_once(
-            &self.sol_statuses,
-            client.get_signature_statuses(&self.sol_signatures),
-        )
-        .await?;
-        statuses
-            .get(index)
-            .cloned()
-            .ok_or_else(|| "missing signature status".into())
+        for (sigs, slot) in self.sol_chunks.iter() {
+            if let Ok(index) = sigs.binary_search_by(|value| value.as_str().cmp(signature)) {
+                // Only Solana tasks wait for their chunk. Other chains settle
+                // independently while Solana providers are slow.
+                let statuses = read_once(slot, client.get_signature_statuses(sigs)).await?;
+                return statuses
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| "missing signature status".into());
+            }
+        }
+        client.get_signature_status(signature).await
     }
 
     async fn evm_block_number<H: HttpOutcall>(
@@ -620,19 +876,40 @@ impl FinalizeContext {
         tag: BlockTag,
         client: &EvmClient<H>,
     ) -> Result<u64, String> {
+        #[cfg(not(test))]
+        {
+            let now = now_ms();
+            let ttl = STATE.with_borrow(|s| match tag {
+                BlockTag::Latest => s.chain_block_time_ms(chain).min(5_000),
+                BlockTag::Finalized => s.chain_finality_poll_ms(chain).min(30_000),
+            });
+            if let Some((height, fetched_at)) =
+                EVM_BLOCK_TTL_CACHE.with_borrow(|c| c.get(&(chain.to_string(), tag)).copied())
+                && now.saturating_sub(fetched_at) < ttl
+            {
+                return Ok(height);
+            }
+        }
         let slot = self
             .evm_blocks
             .borrow_mut()
             .entry((chain.to_string(), tag))
             .or_insert_with(|| Rc::new(futures::lock::Mutex::new(None)))
             .clone();
-        read_once(&slot, async {
+        let res = read_once(&slot, async {
             match tag {
                 BlockTag::Latest => client.block_number().await,
                 BlockTag::Finalized => client.finalized_block_number().await,
             }
         })
-        .await
+        .await;
+        #[cfg(not(test))]
+        if let Ok(height) = res {
+            EVM_BLOCK_TTL_CACHE.with_borrow_mut(|c| {
+                c.insert((chain.to_string(), tag), (height, now_ms()));
+            });
+        }
+        res
     }
 }
 
@@ -660,12 +937,80 @@ fn task_progress(log: &BridgeLog) -> (bool, bool, bool, bool) {
 /// Ethereum, and Solana needs ~15s to finalize. Polling faster than that only
 /// pays to re-read the same answer, so the tier covers a full minute at a
 /// three-second cadence and every tier after it backs off hard.
+#[cfg(test)]
 fn finalize_poll_delay_secs(idle_rounds: u64) -> u64 {
     match idle_rounds {
         0..=19 => 3,   // ~1min: normal EVM/Solana finality lands here
         20..=39 => 15, // ~6min
         40..=99 => 60, // ~1h
         _ => 300,
+    }
+}
+
+/// Chain-aware delay between polls. Eliminates pointless 3-second polling on
+/// slow-finality chains (e.g. Ethereum `finalized` ≈ 13 min, Solana ≈ 13–15s)
+/// while keeping fast chains (BNB / L2) responsive.
+fn chain_poll_delay_secs(
+    task: &BridgeLog,
+    mined_hint: Option<(u64, u64)>,
+    idle_rounds: u64,
+) -> u64 {
+    let active_chain = if !task.from_tx.is_finalized() {
+        &task.from
+    } else if task.to_tx.is_some() {
+        &task.to
+    } else {
+        // Deposit just finalized and payout hasn't been sent yet (e.g. nonce window full).
+        return match &task.to {
+            BridgeTarget::Icp => 1,
+            BridgeTarget::Sol => 2,
+            BridgeTarget::Evm(chain) => {
+                STATE.with_borrow(|s| (s.chain_block_time_ms(chain) / 1_000).clamp(2, 12))
+            }
+        };
+    };
+    match active_chain {
+        BridgeTarget::Icp => 2,
+        BridgeTarget::Sol => match idle_rounds {
+            0 => 10,    // Solana finalized typically lands in ~12–15s
+            1..=4 => 5, // catch finality promptly
+            5..=15 => 15,
+            16..=40 => 60,
+            _ => 300,
+        },
+        BridgeTarget::Evm(chain) => {
+            let (block_time_ms, finality_poll_ms, max_conf) = STATE.with_borrow(|s| {
+                let conf = s.evm_providers.get(chain).map(|(c, _)| *c).unwrap_or(0);
+                (
+                    s.chain_block_time_ms(chain),
+                    s.chain_finality_poll_ms(chain),
+                    conf,
+                )
+            });
+            if let Some((mined_block, chain_height)) = mined_hint {
+                if max_conf > 0 {
+                    let target = mined_block.saturating_add(max_conf);
+                    let remaining = target.saturating_sub(chain_height).max(1);
+                    let est = remaining.saturating_mul(block_time_ms).div_ceil(1_000);
+                    return est.clamp(3, 120);
+                }
+                // `finalized` block tag: poll at chain finality cadence instead of 3s.
+                let base = finality_poll_ms.div_ceil(1_000).max(6);
+                return match idle_rounds {
+                    0..=6 => base,
+                    7..=16 => base.saturating_mul(2).min(180),
+                    _ => 300,
+                };
+            }
+            let bt_secs = block_time_ms.div_ceil(1_000).max(3);
+            match idle_rounds {
+                0 => 3,
+                1..=6 => bt_secs,
+                7..=19 => bt_secs.max(15),
+                20..=59 => 60,
+                _ => 300,
+            }
+        }
     }
 }
 

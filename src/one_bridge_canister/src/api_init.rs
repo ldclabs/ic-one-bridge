@@ -38,6 +38,7 @@ pub struct UpgradeArgs {
     pub governance_canister: Option<Principal>,
     pub erc20_gas_limit: Option<u64>,
     pub resource_limits: Option<store::ResourceLimits>,
+    pub clear_governance_canister: Option<bool>,
 }
 
 fn checked_erc20_gas_limit(gas_limit: Option<u64>) -> Option<u64> {
@@ -129,7 +130,9 @@ fn post_upgrade(args: Option<CanisterArgs>) {
                 if let Some(min_threshold_to_bridge) = args.min_threshold_to_bridge {
                     s.min_threshold_to_bridge = min_threshold_to_bridge;
                 }
-                if let Some(governance_canister) = args.governance_canister {
+                if args.clear_governance_canister == Some(true) {
+                    s.governance_canister = None;
+                } else if let Some(governance_canister) = args.governance_canister {
                     s.governance_canister = Some(governance_canister);
                 }
                 if let Some(erc20_gas_limit) = erc20_gas_limit {

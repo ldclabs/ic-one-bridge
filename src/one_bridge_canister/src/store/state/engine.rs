@@ -19,8 +19,9 @@ pub(super) async fn finalize_bridging() {
         schedule_finalize(Duration::from_secs(3));
         return;
     }
-    let operations = journal::open_ids(1);
-    let tasks = pending::select_due(started, ROUND_TASK_LIMIT - operations.len());
+    let operations = journal::open_ids_due(started, ROUND_RECOVERY_LIMIT);
+    let tasks =
+        pending::select_due_for_round(started, ROUND_TASK_LIMIT.saturating_sub(operations.len()));
     if tasks.is_empty() && operations.is_empty() {
         // A timer may have fired before a rescheduled task became due.
         STATE.with_borrow_mut(|s| {
@@ -28,7 +29,11 @@ pub(super) async fn finalize_bridging() {
             s.finalize_bridging_started_at = 0;
         });
         next_finalize_run_generation();
-        if let Some(due) = pending::next_due() {
+        let next = match (pending::next_due(), journal::next_recovery_due(started)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(due) = next {
             schedule_finalize(Duration::from_millis(due.saturating_sub(started).max(1)));
         }
         return;
@@ -51,109 +56,279 @@ pub(super) async fn finalize_bridging() {
         });
     }
     let context = FinalizeContext::new(&tasks);
+    let (sol_batch_max, evm_routers) = STATE.with_borrow(|s| {
+        let routers: HashMap<String, (Address, usize)> = s
+            .evm_routers
+            .iter()
+            .filter_map(|(chain, cfg)| {
+                let addr = Address::parse_checksummed(&cfg.router, None).ok()?;
+                (cfg.batch_payout_max > 1)
+                    .then_some((chain.clone(), (addr, usize::from(cfg.batch_payout_max))))
+            })
+            .collect();
+        (usize::from(s.sol_config.batch_payout_max), routers)
+    });
+
+    let mut sol_batch_candidates: Vec<BridgeLog> = Vec::new();
+    let mut evm_sign_by_chain: HashMap<String, Vec<BridgeLog>> = HashMap::new();
+    let mut single_tasks: Vec<BridgeLog> = Vec::new();
+    for task in tasks {
+        let ready_fresh_payout = task.from_tx.is_finalized()
+            && task.to_tx.is_none()
+            && task.payout_attempt.is_none()
+            && task.payout_resolution.is_none()
+            && pending::reconciliation_error(&task).is_none();
+        match &task.to {
+            BridgeTarget::Sol
+                if ready_fresh_payout && sol_batch_max > 1 && !is_batch_fallback(task.task_id) =>
+            {
+                sol_batch_candidates.push(task);
+            }
+            BridgeTarget::Evm(chain) if task.from_tx.is_finalized() && task.to_tx.is_none() => {
+                evm_sign_by_chain
+                    .entry(chain.clone())
+                    .or_default()
+                    .push(task);
+            }
+            _ => single_tasks.push(task),
+        }
+    }
+
     enum Job {
         Task(Box<BridgeLog>),
+        SolBatch(Vec<BridgeLog>),
+        EvmBatch(String, Address, Vec<BridgeLog>),
+        EvmSignChain(Vec<BridgeLog>),
         Operation(u64),
     }
+    type TaskReport = (
+        Box<TaskOutcome>,
+        (bool, bool, bool, bool),
+        Option<(u64, u64)>,
+    );
     enum Done {
-        Task(Box<TaskOutcome>, (bool, bool, bool, bool)),
-        Operation(Result<BridgeTx, String>),
+        Tasks(Vec<TaskReport>),
+        Operation(u64, Result<BridgeTx, String>),
     }
+
+    let mut jobs: Vec<Job> = Vec::new();
+    for task in single_tasks {
+        jobs.push(Job::Task(Box::new(task)));
+    }
+    if sol_batch_candidates.len() >= 2 {
+        for chunk in sol_batch_candidates.chunks(sol_batch_max) {
+            if chunk.len() >= 2 {
+                jobs.push(Job::SolBatch(chunk.to_vec()));
+            } else {
+                jobs.push(Job::Task(Box::new(chunk[0].clone())));
+            }
+        }
+    } else {
+        for task in sol_batch_candidates {
+            jobs.push(Job::Task(Box::new(task)));
+        }
+    }
+    for (chain, mut chain_tasks) in evm_sign_by_chain {
+        if let Some(&(router, batch_max)) = evm_routers.get(&chain) {
+            let mut batch: Vec<BridgeLog> = Vec::new();
+            let mut seen_recipients: HashSet<Address> = HashSet::new();
+            let mut singles: Vec<BridgeLog> = Vec::new();
+            for task in chain_tasks.drain(..) {
+                let eligible = task.payout_attempt.is_none()
+                    && task.payout_resolution.is_none()
+                    && pending::reconciliation_error(&task).is_none()
+                    && !is_batch_fallback(task.task_id)
+                    && batch.len() < batch_max;
+                let recipient = if eligible {
+                    STATE.with_borrow(|s| match &task.to_addr {
+                        Some(addr) => parse_evm_address(addr).ok(),
+                        None => derive_evm_address(&s.ecdsa_public_key, &task.user).ok(),
+                    })
+                } else {
+                    None
+                };
+                if let Some(addr) = recipient
+                    && seen_recipients.insert(addr)
+                {
+                    batch.push(task);
+                } else {
+                    singles.push(task);
+                }
+            }
+            if batch.len() >= 2 {
+                jobs.push(Job::EvmBatch(chain.clone(), router, batch));
+            } else {
+                singles.splice(0..0, batch);
+            }
+            if !singles.is_empty() {
+                jobs.push(Job::EvmSignChain(singles));
+            }
+        } else if chain_tasks.len() == 1 {
+            jobs.push(Job::Task(Box::new(chain_tasks.pop().unwrap())));
+        } else if !chain_tasks.is_empty() {
+            // Preserve ascending nonce broadcast order for pipelined single EVM payouts.
+            jobs.push(Job::EvmSignChain(chain_tasks));
+        }
+    }
+    for id in operations {
+        jobs.push(Job::Operation(id));
+    }
+
     use futures::StreamExt;
-    let jobs = tasks
-        .into_iter()
-        .map(|task| Job::Task(Box::new(task)))
-        .chain(operations.into_iter().map(Job::Operation));
-    let mut work = futures::stream::iter(jobs.map(|job| {
+    let mut work = futures::stream::iter(jobs.into_iter().map(|job| {
         let context = context.clone();
         async move {
             match job {
                 Job::Task(task) => {
                     let baseline = task_progress(&task);
-                    Done::Task(
-                        Box::new(process_task(*task, now_ms(), context, run_generation).await),
-                        baseline,
-                    )
+                    let (outcome, mined_hint) =
+                        process_task(*task, now_ms(), context, run_generation).await;
+                    Done::Tasks(vec![(Box::new(outcome), baseline, mined_hint)])
                 }
-                Job::Operation(id) => Done::Operation(recover_operation(id).await),
+                Job::EvmSignChain(chain_tasks) => {
+                    let mut reports = Vec::with_capacity(chain_tasks.len());
+                    for task in chain_tasks {
+                        if !finalize_run_is_current(run_generation) {
+                            break;
+                        }
+                        let baseline = task_progress(&task);
+                        let (outcome, mined_hint) =
+                            process_task(task, now_ms(), context.clone(), run_generation).await;
+                        reports.push((Box::new(outcome), baseline, mined_hint));
+                    }
+                    Done::Tasks(reports)
+                }
+                Job::SolBatch(batch) => {
+                    Done::Tasks(process_sol_batch(batch, now_ms(), context, run_generation).await)
+                }
+                Job::EvmBatch(chain, router, batch) => Done::Tasks(
+                    process_evm_batch(&chain, router, batch, now_ms(), context, run_generation)
+                        .await,
+                ),
+                Job::Operation(id) => Done::Operation(id, recover_operation(id).await),
             }
         }
     }))
     .buffer_unordered(ROUND_TASK_LIMIT);
     let mut has_error = false;
     let mut has_progress = false;
+    let mut chain_errored: HashSet<String> = HashSet::new();
+    let mut chain_progressed: HashSet<String> = HashSet::new();
     while let Some(done) = work.next().await {
         if !finalize_run_is_current(run_generation) {
             return;
         }
         match done {
-            Done::Operation(result) => {
-                has_error |= result.is_err();
-                has_progress |= result.is_ok();
-            }
-            Done::Task(outcome, baseline) => {
-                let abandon = matches!(outcome.as_ref(), TaskOutcome::Abandoned(_));
-                let mut task = (*outcome).into_log();
-                let Some(live) = pending::get(task.task_id) else {
-                    continue;
-                };
-                task.payout_attempt = task.payout_attempt.or(live.payout_attempt);
-                task.ledger = task.ledger.or(live.ledger);
-                conclude_payout_attempt(&mut task);
-
-                has_error |= task.has_transient_error();
-                let progress = baseline != task_progress(&task) || abandon || task.stuck;
-                has_progress |= progress;
-                if abandon || task.is_finalized() {
-                    task.finalized_at = now_ms();
-                    task.from_meta = None;
-                    task.to_meta = None;
-                    if !abandon {
-                        task.error = None;
-                        task.error_chain = None;
-                        task.stuck = false;
-                        task.payout_resolution = Some(PayoutResolution::Completed);
-                        STATE.with_borrow_mut(|s| {
-                            s.total_bridged_tokens =
-                                s.total_bridged_tokens.saturating_add(task.icp_amount);
-                            s.total_collected_fees =
-                                s.total_collected_fees.saturating_add(task.fee);
-                            if task.from == BridgeTarget::Icp {
-                                s.icp_collected_fees =
-                                    s.icp_collected_fees.saturating_add(task.fee);
-                            }
-                        });
-                        if let Some(id) = task.payout_attempt {
-                            let _ = journal::completed(
-                                id,
-                                task.to_tx.clone().expect("finalized payout"),
-                            );
-                            journal::handled(id);
-                        }
-                        let _ = journal::completed(task.task_id, task.from_tx.clone());
-                    } else {
-                        journal::failed(
-                            task.task_id,
-                            task.error.clone().unwrap_or_default(),
-                            false,
-                            false,
-                        );
-                    }
-                    journal::handled(task.task_id);
-                    archive_task(&task).expect("archive task");
+            Done::Operation(id, result) => {
+                let ok = result.is_ok();
+                journal::record_recovery_result(id, ok, now_ms());
+                has_error |= !ok;
+                has_progress |= ok;
+                if ok {
+                    chain_progressed.insert("ICP".into());
                 } else {
-                    task.poll_attempts = if progress {
-                        0
-                    } else {
-                        task.poll_attempts.saturating_add(1)
+                    chain_errored.insert("ICP".into());
+                }
+            }
+            Done::Tasks(reports) => {
+                for (outcome, baseline, mined_hint) in reports {
+                    let abandon = matches!(outcome.as_ref(), TaskOutcome::Abandoned(_));
+                    let mut task = (*outcome).into_log();
+                    let Some(live) = pending::get(task.task_id) else {
+                        continue;
                     };
-                    let delay = if task.has_transient_error() {
-                        error_backoff_secs(u64::from(task.poll_attempts).max(1))
+                    task.payout_attempt = task.payout_attempt.or(live.payout_attempt);
+                    task.ledger = task.ledger.or(live.ledger);
+                    let was_expired_evm = matches!(
+                        (&task.to, task.payout_resolution),
+                        (BridgeTarget::Evm(_), Some(PayoutResolution::Expired))
+                    );
+                    if was_expired_evm && let BridgeTarget::Evm(chain) = &task.to {
+                        let est = STATE.with_borrow(|s| {
+                            let (_, gp, tip) =
+                                s.evm_latest_gas.get(chain).copied().unwrap_or_default();
+                            let bumped = bump_priority_fee(tip).unwrap_or(tip);
+                            let max_fee = calculate_max_fee_per_gas(gp, bumped).unwrap_or(gp);
+                            u128::from(s.chain_erc20_gas_limit(chain)).saturating_mul(max_fee)
+                        });
+                        budget::refund_gas(chain, est, task.payout_started_at);
+                    }
+                    conclude_payout_attempt(&mut task);
+
+                    if task.has_transient_error() {
+                        has_error = true;
+                        if let Some(ec) = &task.error_chain {
+                            chain_errored.insert(ec.name().to_string());
+                        }
                     } else {
-                        finalize_poll_delay_secs(u64::from(task.poll_attempts))
-                    };
-                    task.next_poll_at = now_ms().saturating_add(delay * 1000);
-                    pending::insert(&task);
+                        chain_progressed.insert(task.from.name().to_string());
+                        if task.from_tx.is_finalized() {
+                            chain_progressed.insert(task.to.name().to_string());
+                        }
+                    }
+                    let current_progress = task_progress(&task);
+                    let only_mined_flipped = baseline.0 == current_progress.0
+                        && baseline.1 == current_progress.1
+                        && !baseline.2
+                        && current_progress.2
+                        && baseline.3 == current_progress.3;
+                    let progress = baseline != current_progress || abandon || task.stuck;
+                    has_progress |= progress;
+                    if abandon || task.is_finalized() {
+                        clear_batch_fallback(task.task_id);
+                        task.finalized_at = now_ms();
+                        task.from_meta = None;
+                        task.to_meta = None;
+                        if !abandon {
+                            task.error = None;
+                            task.error_chain = None;
+                            task.stuck = false;
+                            task.payout_resolution = Some(PayoutResolution::Completed);
+                            STATE.with_borrow_mut(|s| {
+                                s.total_bridged_tokens =
+                                    s.total_bridged_tokens.saturating_add(task.icp_amount);
+                                s.total_collected_fees =
+                                    s.total_collected_fees.saturating_add(task.fee);
+                                if task.from == BridgeTarget::Icp {
+                                    s.icp_collected_fees =
+                                        s.icp_collected_fees.saturating_add(task.fee);
+                                }
+                            });
+                            if let Some(id) = task.payout_attempt {
+                                let _ = journal::completed(
+                                    id,
+                                    task.to_tx.clone().expect("finalized payout"),
+                                );
+                                journal::handled(id);
+                            }
+                            let _ = journal::completed(task.task_id, task.from_tx.clone());
+                        } else {
+                            journal::failed(
+                                task.task_id,
+                                task.error.clone().unwrap_or_default(),
+                                false,
+                                false,
+                            );
+                        }
+                        journal::handled(task.task_id);
+                        archive_task(&task).expect("archive task");
+                    } else {
+                        // Flipping `payout_mined` counts as round progress (clearing
+                        // error counters) without resetting slow-finality chains back
+                        // to 3-second polling!
+                        task.poll_attempts = if progress && !only_mined_flipped {
+                            0
+                        } else {
+                            task.poll_attempts.saturating_add(1)
+                        };
+                        let delay = if task.has_transient_error() {
+                            error_backoff_secs(u64::from(task.poll_attempts).max(1))
+                        } else {
+                            chain_poll_delay_secs(&task, mined_hint, u64::from(task.poll_attempts))
+                        };
+                        task.next_poll_at = now_ms().saturating_add(delay * 1000);
+                        pending::insert(&task);
+                    }
                 }
             }
         }
@@ -161,10 +336,20 @@ pub(super) async fn finalize_bridging() {
     if !finalize_run_is_current(run_generation) {
         return;
     }
-    let unresolved = !journal::open_ids(1).is_empty();
-    let operation_delay = STATE.with_borrow_mut(|s| {
+    let now = now_ms();
+    let recovery_due = journal::next_recovery_due(now);
+    let _operation_delay = STATE.with_borrow_mut(|s| {
         s.finalize_bridging_round = (s.finalize_bridging_round.0.saturating_add(1), false);
         s.finalize_bridging_started_at = 0;
+        for chain in &chain_progressed {
+            s.chain_error_rounds.remove(chain);
+        }
+        for chain in &chain_errored {
+            if !chain_progressed.contains(chain) {
+                let entry = s.chain_error_rounds.entry(chain.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
         s.error_rounds = if has_error && !has_progress {
             s.error_rounds.saturating_add(1)
         } else {
@@ -172,16 +357,221 @@ pub(super) async fn finalize_bridging() {
         };
         error_backoff_secs(s.error_rounds).max(3)
     });
-    let now = now_ms();
-    let next = match (pending::next_due(), unresolved) {
-        (Some(due), true) => Some(due.min(now.saturating_add(operation_delay * 1000))),
-        (Some(due), false) => Some(due),
-        (None, true) => Some(now.saturating_add(operation_delay * 1000)),
-        (None, false) => None,
+    let next = match (pending::next_due(), recovery_due) {
+        (Some(due), Some(rec)) => Some(due.min(rec)),
+        (Some(due), None) => Some(due),
+        (None, Some(rec)) => Some(rec),
+        (None, None) => None,
     };
     clear_finalize_timer();
     if let Some(due) = next {
         schedule_finalize(Duration::from_millis(due.saturating_sub(now).max(1)));
+    }
+}
+
+async fn process_sol_batch(
+    mut batch: Vec<BridgeLog>,
+    now_ms: u64,
+    context: FinalizeContext,
+    run_generation: u64,
+) -> Vec<(
+    Box<TaskOutcome>,
+    (bool, bool, bool, bool),
+    Option<(u64, u64)>,
+)> {
+    if STATE.with_borrow(|s| !s.svm_mint_verified) && initialization::is_running() {
+        return batch
+            .into_iter()
+            .map(|t| {
+                let b = task_progress(&t);
+                (Box::new(TaskOutcome::Retained(t)), b, None)
+            })
+            .collect();
+    }
+    let baselines: Vec<_> = batch.iter().map(task_progress).collect();
+    match transactions::build_spl_batch_payout_tx(&mut batch, run_generation).await {
+        Ok((signed, included)) => {
+            let tail = batch.split_off(included);
+            let mut reports = Vec::with_capacity(included + tail.len());
+            let mut any_claimed = false;
+            for (mut task, baseline) in batch.into_iter().zip(baselines[..included].iter().copied())
+            {
+                match claim_pending_payout(run_generation, task.task_id, &signed, now_ms) {
+                    PayoutClaim::Claimed => {
+                        any_claimed = true;
+                        record_payout(
+                            &mut task,
+                            signed.tx.clone(),
+                            Some(signed.meta.clone()),
+                            now_ms,
+                        );
+                        task.error = None;
+                        task.error_chain = None;
+                        task.stuck = false;
+                    }
+                    PayoutClaim::Existing(tx, meta) => {
+                        record_payout(&mut task, tx, meta, now_ms);
+                    }
+                    PayoutClaim::RunSuperseded | PayoutClaim::TaskGone => {}
+                    PayoutClaim::ReconciliationRequired(err) => {
+                        let fault = payout_fault(&task, err);
+                        apply_fault(&mut task, BridgeTarget::Sol, fault, now_ms);
+                    }
+                }
+                reports.push((Box::new(TaskOutcome::Retained(task)), baseline, None));
+            }
+            if any_claimed && let Err(err) = broadcast_raw(&BridgeTarget::Sol, &signed.meta).await {
+                let msg = format!("SOL: {err}");
+                for (outcome, _, _) in &mut reports {
+                    if let TaskOutcome::Retained(task) = outcome.as_mut()
+                        && task.error.is_none()
+                    {
+                        let fault = payout_fault(task, msg.clone());
+                        apply_fault(task, BridgeTarget::Sol, fault, now_ms);
+                    }
+                }
+            }
+            for task in tail {
+                let baseline = task_progress(&task);
+                let (outcome, hint) =
+                    process_task(task, now_ms, context.clone(), run_generation).await;
+                reports.push((Box::new(outcome), baseline, hint));
+            }
+            reports
+        }
+        Err(err) => {
+            // If no journal entries were opened (e.g. MTU / preflight), fall
+            // back cleanly to individual tasks so one bad task never holds others.
+            let any_started = batch.iter().any(|t| t.payout_attempt.is_some());
+            if !any_started {
+                let mut reports = Vec::with_capacity(batch.len());
+                for task in batch {
+                    mark_batch_fallback(task.task_id);
+                    let baseline = task_progress(&task);
+                    let (outcome, hint) =
+                        process_task(task, now_ms, context.clone(), run_generation).await;
+                    reports.push((Box::new(outcome), baseline, hint));
+                }
+                return reports;
+            }
+            let msg = format!("SOL: {err}");
+            batch
+                .into_iter()
+                .zip(baselines)
+                .map(|(mut task, baseline)| {
+                    let fault = payout_fault(&task, msg.clone());
+                    apply_fault(&mut task, BridgeTarget::Sol, fault, now_ms);
+                    (Box::new(TaskOutcome::Retained(task)), baseline, None)
+                })
+                .collect()
+        }
+    }
+}
+
+async fn process_evm_batch(
+    chain: &str,
+    router: Address,
+    mut batch: Vec<BridgeLog>,
+    now_ms: u64,
+    context: FinalizeContext,
+    run_generation: u64,
+) -> Vec<(
+    Box<TaskOutcome>,
+    (bool, bool, bool, bool),
+    Option<(u64, u64)>,
+)> {
+    let target = BridgeTarget::Evm(chain.to_string());
+    let baselines: Vec<_> = batch.iter().map(task_progress).collect();
+    match transactions::build_evm_batch_payout_tx(chain, router, &mut batch, now_ms, run_generation)
+        .await
+    {
+        Ok(signed) => {
+            let mut reports = Vec::with_capacity(batch.len());
+            let mut any_claimed = false;
+            for (mut task, baseline) in batch.into_iter().zip(baselines) {
+                match claim_pending_payout(run_generation, task.task_id, &signed, now_ms) {
+                    PayoutClaim::Claimed => {
+                        any_claimed = true;
+                        record_payout(
+                            &mut task,
+                            signed.tx.clone(),
+                            Some(signed.meta.clone()),
+                            now_ms,
+                        );
+                        task.error = None;
+                        task.error_chain = None;
+                        task.stuck = false;
+                    }
+                    PayoutClaim::Existing(tx, meta) => {
+                        record_payout(&mut task, tx, meta, now_ms);
+                    }
+                    PayoutClaim::RunSuperseded | PayoutClaim::TaskGone => {}
+                    PayoutClaim::ReconciliationRequired(err) => {
+                        let fault = payout_fault(&task, err);
+                        apply_fault(&mut task, target.clone(), fault, now_ms);
+                    }
+                }
+                reports.push((Box::new(TaskOutcome::Retained(task)), baseline, None));
+            }
+            if any_claimed && let Err(err) = broadcast_raw(&target, &signed.meta).await {
+                let msg = format!("{chain}: {err}");
+                for (outcome, _, _) in &mut reports {
+                    if let TaskOutcome::Retained(task) = outcome.as_mut()
+                        && task.error.is_none()
+                    {
+                        let fault = payout_fault(task, msg.clone());
+                        apply_fault(task, target.clone(), fault, now_ms);
+                    }
+                }
+            }
+            reports
+        }
+        Err(err) => {
+            let any_started = batch.iter().any(|t| t.payout_attempt.is_some());
+            if !any_started {
+                let mut reports = Vec::with_capacity(batch.len());
+                for task in batch {
+                    let baseline = task_progress(&task);
+                    let (outcome, hint) =
+                        process_task(task, now_ms, context.clone(), run_generation).await;
+                    reports.push((Box::new(outcome), baseline, hint));
+                }
+                return reports;
+            }
+            let msg = format!("{chain}: {err}");
+            batch
+                .into_iter()
+                .zip(baselines)
+                .map(|(mut task, baseline)| {
+                    let fault = payout_fault(&task, msg.clone());
+                    apply_fault(&mut task, target.clone(), fault, now_ms);
+                    (Box::new(TaskOutcome::Retained(task)), baseline, None)
+                })
+                .collect()
+        }
+    }
+}
+
+fn apply_fault(task: &mut BridgeLog, chain: BridgeTarget, fault: TaskFault, now_ms: u64) {
+    match fault {
+        TaskFault::Transient(err) => {
+            ic_cdk::api::debug_print(format!("finalize_tasks failed: {err}"));
+            task.error = Some(crate::outcall::public_error(&err, &[]));
+            task.error_chain = Some(chain);
+            task.stuck = false;
+        }
+        TaskFault::Stuck(err) => {
+            ic_cdk::api::debug_print(format!("bridging task is stuck: {err}"));
+            task.error = Some(crate::outcall::public_error(&err, &[]));
+            task.error_chain = Some(chain);
+            task.stuck = true;
+        }
+        TaskFault::Abandon(err) => {
+            task.error = Some(crate::outcall::public_error(&err, &[]));
+            task.error_chain = Some(chain);
+            task.stuck = false;
+            task.finalized_at = now_ms;
+        }
     }
 }
 
@@ -243,12 +633,14 @@ async fn process_task(
     now_ms: u64,
     context: FinalizeContext,
     run_generation: u64,
-) -> TaskOutcome {
+) -> (TaskOutcome, Option<(u64, u64)>) {
+    let mut mined_hint = None;
     let rt = async {
         ensure_task_reconciled(&task)
             .map_err(|error| (task.from.clone(), TaskFault::Stuck(error)))?;
+        let was_deposit_final = task.from_tx.is_finalized();
         let from = task.from.clone();
-        if !settle_deposit(&mut task, &context, now_ms)
+        if !settle_deposit(&mut task, &context, now_ms, &mut mined_hint)
             .await
             .map_err(|e| (from, e))?
         {
@@ -257,14 +649,26 @@ async fn process_task(
         if !finalize_run_is_current(run_generation) {
             return Ok(());
         }
+        // If this deposit *just* finalized during a parallel poll, check
+        // whether the destination EVM chain's nonce pipeline has room; if not,
+        // commit the finalized deposit cleanly and send the payout next round.
+        if !was_deposit_final
+            && task.to_tx.is_none()
+            && let BridgeTarget::Evm(chain) = &task.to
+        {
+            let window = STATE.with_borrow(|s| usize::from(s.chain_nonce_window(chain)));
+            if pending::live_unmined_evm_count(chain, Some(task.task_id)) >= window {
+                return Ok(());
+            }
+        }
         let to = task.to.clone();
-        settle_payout(&mut task, &context, now_ms, run_generation)
+        settle_payout(&mut task, &context, now_ms, run_generation, &mut mined_hint)
             .await
             .map_err(|e| (to, e))
     }
     .await;
 
-    match rt {
+    let outcome = match rt {
         Ok(()) => {
             task.error = None;
             task.error_chain = None;
@@ -293,7 +697,7 @@ async fn process_task(
                 ));
                 task.error_chain = Some(chain);
                 task.stuck = true;
-                return TaskOutcome::Retained(task);
+                return (TaskOutcome::Retained(task), mined_hint);
             }
 
             task.error = Some(crate::outcall::public_error(&err, &[]));
@@ -303,7 +707,8 @@ async fn process_task(
             task.from_meta = None;
             TaskOutcome::Abandoned(task)
         }
-    }
+    };
+    (outcome, mined_hint)
 }
 
 /// Advances the incoming side of a task and tells whether its deposit is
@@ -312,7 +717,10 @@ async fn settle_deposit(
     task: &mut BridgeLog,
     context: &FinalizeContext,
     now_ms: u64,
+    mined_hint: &mut Option<(u64, u64)>,
 ) -> Result<bool, TaskFault> {
+    let replicate_final =
+        STATE.with_borrow(|s| s.security_config.should_replicate_deposit(task.icp_amount));
     match (task.from.clone(), task.from_tx.clone()) {
         (BridgeTarget::Evm(chain), BridgeTx::Evm(false, hash)) => {
             let tx_hash: TxHash = (*hash).into();
@@ -325,6 +733,8 @@ async fn settle_deposit(
                 task.from_meta.as_ref(),
                 task.created_at,
                 now_ms,
+                replicate_final,
+                false,
             )
             .await
             .map_err(|err| err.into_fault(&chain))?;
@@ -335,7 +745,13 @@ async fn settle_deposit(
                     task.from_meta = None;
                     Ok(true)
                 }
-                TxStatus::Mined => Ok(false),
+                TxStatus::Mined {
+                    block_number,
+                    chain_height,
+                } => {
+                    *mined_hint = Some((block_number, chain_height));
+                    Ok(false)
+                }
                 TxStatus::Pending { seen } => {
                     if !seen {
                         rebroadcast(&task.from, task.from_meta.as_ref(), task.created_at, now_ms)
@@ -357,6 +773,8 @@ async fn settle_deposit(
                 task.from_meta.as_ref(),
                 task.created_at,
                 now_ms,
+                replicate_final,
+                false,
             )
             .await
             .map_err(|err| err.into_fault("SOL"))?;
@@ -366,7 +784,7 @@ async fn settle_deposit(
                     task.from_meta = None;
                     Ok(true)
                 }
-                TxStatus::Mined => Ok(false),
+                TxStatus::Mined { .. } => Ok(false),
                 TxStatus::Pending { seen } => {
                     if !seen {
                         rebroadcast(&task.from, task.from_meta.as_ref(), task.created_at, now_ms)
@@ -480,7 +898,9 @@ async fn settle_payout(
     context: &FinalizeContext,
     now_ms: u64,
     run_generation: u64,
+    mined_hint: &mut Option<(u64, u64)>,
 ) -> Result<(), TaskFault> {
+    let replicate_dead = STATE.with_borrow(|s| s.security_config.replicate_dead_payout_check);
     match (task.to.clone(), task.to_tx.clone()) {
         (BridgeTarget::Icp, None) => {
             let to = match &task.to_addr {
@@ -532,6 +952,13 @@ async fn settle_payout(
                 Err(error) => Err(payout_fault(task, error)),
             }
         }
+        (BridgeTarget::Sol, None)
+            if STATE.with_borrow(|s| !s.svm_mint_verified) && initialization::is_running() =>
+        {
+            // Post-upgrade mint verification is still in flight; defer without
+            // marking SOL with a spurious transient error.
+            Ok(())
+        }
         (BridgeTarget::Evm(_) | BridgeTarget::Sol, None) => {
             send_payout(task, now_ms, run_generation).await
         }
@@ -547,6 +974,8 @@ async fn settle_payout(
                 task.to_meta.as_ref(),
                 since,
                 now_ms,
+                false,
+                replicate_dead,
             )
             .await
             .map_err(|err| err.into_fault(&chain))?;
@@ -562,8 +991,12 @@ async fn settle_payout(
                 }
                 // Its nonce is spent: the next payout on this chain may be
                 // signed while this one waits to finalize.
-                TxStatus::Mined => {
+                TxStatus::Mined {
+                    block_number,
+                    chain_height,
+                } => {
                     task.payout_mined = Some(true);
+                    *mined_hint = Some((block_number, chain_height));
                     Ok(())
                 }
                 TxStatus::Pending { seen } => {
@@ -575,19 +1008,18 @@ async fn settle_payout(
                     }
                     Ok(())
                 }
-                // Unlike a failed deposit, a failed payout leaves the
-                // bridge owing the user, and rebuilding it automatically
-                // would burn gas on every attempt. Leave it for an
-                // administrator.
                 TxStatus::Failed(reason) => {
+                    mark_batch_fallback(task.task_id);
                     task.payout_resolution = Some(PayoutResolution::Failed);
                     task.payout_mined = None;
                     Err(TaskFault::Stuck(format!(
                         "{chain}: outgoing transaction {tx_hash} {reason}; retry or close this task"
                     )))
                 }
-                // It can never land, so a fresh one cannot pay twice.
+                // It can never land, so a fresh one cannot pay twice. Retry
+                // individually next round if it came from a batch.
                 TxStatus::Dead(reason) => {
+                    mark_batch_fallback(task.task_id);
                     ic_cdk::api::debug_print(format!(
                         "{chain}: outgoing transaction {tx_hash} {reason}; it is rebuilt next round"
                     ));
@@ -598,9 +1030,17 @@ async fn settle_payout(
         }
         (BridgeTarget::Sol, Some(BridgeTx::Sol(false, signature))) => {
             let since = payout_since(task);
-            let status = check_sol_tx(context, &signature, task.to_meta.as_ref(), since, now_ms)
-                .await
-                .map_err(|err| err.into_fault("SOL"))?;
+            let status = check_sol_tx(
+                context,
+                &signature,
+                task.to_meta.as_ref(),
+                since,
+                now_ms,
+                false,
+                replicate_dead,
+            )
+            .await
+            .map_err(|err| err.into_fault("SOL"))?;
             match status {
                 TxStatus::Confirmed(()) => {
                     task.payout_resolution = Some(PayoutResolution::Completed);
@@ -608,7 +1048,7 @@ async fn settle_payout(
                     task.to_meta = None;
                     Ok(())
                 }
-                TxStatus::Mined => Ok(()),
+                TxStatus::Mined { .. } => Ok(()),
                 TxStatus::Pending { seen } => {
                     if !seen {
                         rebroadcast(&task.to, task.to_meta.as_ref(), since, now_ms).await;
@@ -616,12 +1056,14 @@ async fn settle_payout(
                     Ok(())
                 }
                 TxStatus::Failed(reason) => {
+                    mark_batch_fallback(task.task_id);
                     task.payout_resolution = Some(PayoutResolution::Failed);
                     Err(TaskFault::Stuck(format!(
                         "SOL: outgoing transaction {reason}; retry or close this task"
                     )))
                 }
                 TxStatus::Dead(reason) => {
+                    mark_batch_fallback(task.task_id);
                     ic_cdk::api::debug_print(format!(
                         "SOL: outgoing transaction {reason}; it is rebuilt next round"
                     ));
@@ -717,6 +1159,7 @@ async fn sign_payout(
 /// replaced and can never be mined. See [`EvmClient::replaced`] for how
 /// that is established without mistaking a provider's lag for it. The
 /// sender is only worked out for that check.
+#[allow(clippy::too_many_arguments)]
 async fn check_evm_tx(
     context: &FinalizeContext,
     chain: &str,
@@ -725,41 +1168,85 @@ async fn check_evm_tx(
     meta: Option<&TxMeta>,
     since_ms: u64,
     now_ms: u64,
+    replicate_final: bool,
+    replicate_dead: bool,
 ) -> Result<TxStatus<EvmReceipt>, TxCheckError> {
     let client = evm_client(chain)?;
-    let receipt = client
-        .get_transaction_receipt(tx_hash)
-        .await
-        .map_err(|err| format!("failed to get transaction receipt, error: {err}"))?;
+    let raw_hash: [u8; 32] = (*tx_hash).into();
+    let cached = get_cached_mined_receipt(chain, raw_hash);
+    let receipt = match cached {
+        Some(receipt) => Some(receipt),
+        None => context
+            .evm_receipt(chain, tx_hash, &client)
+            .await
+            .map_err(|err| format!("failed to get transaction receipt, error: {err}"))?,
+    };
 
     match receipt {
         Some(receipt) if receipt.transaction_hash == *tx_hash => {
             let Some(block_number) = receipt.block_number() else {
                 return Ok(TxStatus::Pending { seen: true });
             };
-            let confirmed = if client.max_confirmations == 0 {
-                context
+            let (confirmed, chain_height) = if client.max_confirmations == 0 {
+                let height = context
                     .evm_block_number(chain, BlockTag::Finalized, &client)
                     .await
-                    .map_err(|err| format!("failed to get finalized block, error: {err}"))?
-                    >= block_number
+                    .map_err(|err| format!("failed to get finalized block, error: {err}"))?;
+                (height >= block_number, height)
             } else {
-                context
+                let height = context
                     .evm_block_number(chain, BlockTag::Latest, &client)
                     .await
-                    .map_err(|err| format!("failed to get block number, error: {err}"))?
-                    .saturating_sub(block_number)
-                    >= client.max_confirmations
+                    .map_err(|err| format!("failed to get block number, error: {err}"))?;
+                (
+                    height.saturating_sub(block_number) >= client.max_confirmations,
+                    height,
+                )
             };
             if !confirmed {
-                return Ok(TxStatus::Mined);
+                cache_mined_receipt(chain, raw_hash, receipt);
+                return Ok(TxStatus::Mined {
+                    block_number,
+                    chain_height,
+                });
             }
-            if !client.receipt_is_canonical(&receipt).await? {
+            if replicate_final && receipt.succeeded() {
+                let required_height = if client.max_confirmations == 0 {
+                    block_number
+                } else {
+                    block_number.saturating_add(client.max_confirmations)
+                };
+                // Run the three consensus-backed finality checks concurrently and
+                // skip the redundant non-replicated canonical header fetch.
+                let (rep_receipt, rep_height, rep_canonical) = futures::join!(
+                    client.get_transaction_receipt_replicated(tx_hash),
+                    client
+                        .height_at_least_replicated(required_height, client.max_confirmations == 0),
+                    client.receipt_is_canonical_replicated(&receipt),
+                );
+                let rep_receipt =
+                    rep_receipt.map_err(|err| format!("replicated receipt check failed: {err}"))?;
+                if rep_receipt.as_ref() != Some(&receipt) {
+                    evict_mined_receipt(chain, raw_hash);
+                    return Ok(TxStatus::Pending { seen: true });
+                }
+                if !rep_height? {
+                    return Ok(TxStatus::Mined {
+                        block_number,
+                        chain_height,
+                    });
+                }
+                if !rep_canonical? {
+                    evict_mined_receipt(chain, raw_hash);
+                    clear_evm_caches(chain);
+                    return Ok(TxStatus::Pending { seen: true });
+                }
+            } else if !client.receipt_is_canonical(&receipt).await? {
+                evict_mined_receipt(chain, raw_hash);
+                clear_evm_caches(chain);
                 return Ok(TxStatus::Pending { seen: true });
             }
-            // A mined-and-reverted transaction will never finalize, so it
-            // must not be reported as merely unconfirmed — that polls
-            // forever.
+            evict_mined_receipt(chain, raw_hash);
             Ok(if receipt.succeeded() {
                 TxStatus::Confirmed(receipt)
             } else {
@@ -767,6 +1254,7 @@ async fn check_evm_tx(
             })
         }
         _ => {
+            evict_mined_receipt(chain, raw_hash);
             if now_ms.saturating_sub(since_ms) >= ABSENCE_PROOF_WINDOW_MS {
                 return Err(TxCheckError::Reconcile("transaction history is too old for automatic absence proofs; reconcile or recheck it".into()));
             }
@@ -775,11 +1263,18 @@ async fn check_evm_tx(
                     deadline: TxDeadline::Nonce(nonce),
                     ..
                 }) = meta
-                && client.replaced(&sender()?, *nonce, tx_hash).await?
             {
-                return Ok(TxStatus::Dead(format!(
-                    "was replaced: nonce {nonce} was spent by another transaction"
-                )));
+                let addr = sender()?;
+                if client.replaced(&addr, *nonce, tx_hash).await?
+                    && (!replicate_dead
+                        || client
+                            .replaced_with_replication(&addr, *nonce, tx_hash, true)
+                            .await?)
+                {
+                    return Ok(TxStatus::Dead(format!(
+                        "was replaced: nonce {nonce} was spent by another transaction"
+                    )));
+                }
             }
             Ok(TxStatus::Pending { seen: false })
         }
@@ -787,24 +1282,32 @@ async fn check_evm_tx(
 }
 
 /// Where a Solana transaction has got to.
-///
-/// A transaction no provider has expires once the finalized block height
-/// is past the last height its blockhash is valid at. See
-/// [`SvmClient::expired`] for how that is established without mistaking a
-/// provider's lag for it.
 async fn check_sol_tx(
     context: &FinalizeContext,
     signature: &[u8; 64],
     meta: Option<&TxMeta>,
     since_ms: u64,
     now_ms: u64,
+    replicate_final: bool,
+    replicate_dead: bool,
 ) -> Result<TxStatus<()>, TxCheckError> {
     let client = svm_client();
     let signature = SvmSignature::from(*signature).to_string();
     let status = context.sol_status(&signature, &client).await?;
 
     match status {
-        SolTxStatus::Finalized => Ok(TxStatus::Confirmed(())),
+        SolTxStatus::Finalized => {
+            if replicate_final {
+                let rep = client
+                    .get_signature_status_replicated(&signature, 0)
+                    .await
+                    .map_err(|err| format!("replicated signature check failed: {err}"))?;
+                if rep != SolTxStatus::Finalized {
+                    return Ok(TxStatus::Pending { seen: true });
+                }
+            }
+            Ok(TxStatus::Confirmed(()))
+        }
         SolTxStatus::Failed(err) => Ok(TxStatus::Failed(format!("failed on chain: {err}"))),
         SolTxStatus::Landed => Ok(TxStatus::Pending { seen: true }),
         SolTxStatus::Unknown => {
@@ -813,7 +1316,12 @@ async fn check_sol_tx(
             }
             if now_ms.saturating_sub(since_ms) >= UNSEEN_TX_GRACE_MS
                 && let Some(validity) = meta.and_then(|m| m.svm_validity.as_ref())
-                && client.expired(&signature, validity).await?
+                && let Some(observed_slot) =
+                    client.expired_observed_slot(&signature, validity).await?
+                && (!replicate_dead
+                    || client
+                        .expired_replicated(&signature, validity, observed_slot)
+                        .await?)
             {
                 return Ok(TxStatus::Dead(
                     "expired: two finalized views reject its recorded blockhash".to_string(),

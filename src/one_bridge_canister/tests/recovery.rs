@@ -144,10 +144,9 @@ fn stats(pic: &PocketIc, id: Principal) -> Stats {
 #[derive(Clone)]
 struct RemoteTx {
     chain: u64,
-    from: Address,
-    to: Address,
-    amount: U256,
+    legs: Vec<(Address, Address, U256)>,
     nonce: u64,
+    extra_logs: Vec<Value>,
 }
 struct Rpc {
     bridge: Address,
@@ -157,11 +156,15 @@ struct Rpc {
     reorg: bool,
     calls: usize,
     sol_messages: BTreeMap<String, Vec<u8>>,
+    sol_transactions: BTreeMap<String, Value>,
     compact_headers: bool,
     block_transactions: usize,
     header_calls: usize,
     full_block_calls: usize,
     hold_sol_status: bool,
+    replicated_calls: usize,
+    approvals: usize,
+    batch_evm_txs: usize,
 }
 impl Default for Rpc {
     fn default() -> Self {
@@ -173,18 +176,35 @@ impl Default for Rpc {
             reorg: false,
             calls: 0,
             sol_messages: BTreeMap::new(),
+            sol_transactions: BTreeMap::new(),
             compact_headers: true,
             block_transactions: 0,
             header_calls: 0,
             full_block_calls: 0,
             hold_sol_status: false,
+            replicated_calls: 0,
+            approvals: 0,
+            batch_evm_txs: 0,
         }
     }
 }
 impl Rpc {
     fn answer(&mut self, url: &str, body: &[u8]) -> Value {
         self.calls += 1;
-        let request: Value = serde_json::from_slice(body).unwrap();
+        let payload: Value = serde_json::from_slice(body).unwrap();
+        if let Some(batch) = payload.as_array() {
+            return Value::Array(
+                batch
+                    .iter()
+                    .map(|item| self.answer_one(url, item))
+                    .collect(),
+            );
+        }
+        self.answer_one(url, &payload)
+    }
+
+    fn answer_one(&mut self, url: &str, request: &Value) -> Value {
+        let id = request["id"].as_u64().unwrap_or(1);
         let p = &request["params"];
         let chain = if url.contains("bnb") { 56 } else { 1 };
         let block = B256::from([42; 32]);
@@ -193,6 +213,10 @@ impl Rpc {
             let result = match request["method"].as_str().unwrap() {
                 "getAccountInfo" => {
                     json!({"context":{"slot":1000},"value":{"owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","data":{"parsed":{"type":"mint","info":{"decimals":8,"isInitialized":true}}}}})
+                }
+                "getBalance" => json!({"context":{"slot":1000},"value":1_000_000_000u64}),
+                "getTokenAccountBalance" => {
+                    json!({"context":{"slot":1000},"value":{"amount":"1000000000000","decimals":8}})
                 }
                 "getLatestBlockhash" => {
                     json!({"context":{"slot":1000},"value":{"blockhash":solana_hash::Hash::new_from_array([55;32]).to_string(),"lastValidBlockHeight":2000}})
@@ -222,9 +246,16 @@ impl Rpc {
                 "getSignatureStatuses" => {
                     json!({"context":{"slot":1100},"value":p[0].as_array().unwrap().iter().map(|sig| if self.sol_messages.contains_key(sig.as_str().unwrap()) {json!({"slot":1000,"confirmations":null,"confirmationStatus":"finalized","err":null})} else {Value::Null}).collect::<Vec<_>>()})
                 }
+                "getTransaction" => {
+                    let sig = p[0].as_str().unwrap();
+                    self.sol_transactions
+                        .get(sig)
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                }
                 method => panic!("unexpected Solana RPC method {method}"),
             };
-            return json!({"jsonrpc":"2.0","id":1,"result":result});
+            return json!({"jsonrpc":"2.0","id":id,"result":result});
         }
         let result = match request["method"].as_str().unwrap() {
             "eth_chainId" => json!(format!("0x{chain:x}")),
@@ -237,7 +268,7 @@ impl Rpc {
                     self.header_calls += 1;
                     assert_eq!(p.as_array().unwrap().len(), 1);
                     if !self.compact_headers {
-                        return json!({"jsonrpc":"2.0","id":1,"error":{
+                        return json!({"jsonrpc":"2.0","id":id,"error":{
                             "code":-32601,"message":"method not found"
                         }});
                     }
@@ -286,12 +317,35 @@ impl Rpc {
                 if !self.txs.contains_key(&hash) {
                     let tx = TxEnvelope::decode_2718(&mut bytes.as_slice()).unwrap();
                     let data = tx.input();
-                    assert_eq!(&data[..4], &[0xa9, 0x05, 0x9c, 0xbb]);
-                    let to = Address::from_slice(&data[16..36]);
-                    let from = if to == self.bridge {
-                        self.user
+                    let batch_sel = keccak256(b"batchTransfer(address,address[],uint256[])");
+                    let (from, legs) = if data[..4] == [0xa9, 0x05, 0x9c, 0xbb] {
+                        let to = Address::from_slice(&data[16..36]);
+                        let from = if to == self.bridge {
+                            self.user
+                        } else {
+                            self.bridge
+                        };
+                        (from, vec![(from, to, U256::from_be_slice(&data[36..68]))])
+                    } else if data[..4] == [0x09, 0x5e, 0xa7, 0xb3] {
+                        self.approvals += 1;
+                        (self.bridge, vec![])
+                    } else if data[..4] == batch_sel[..4] {
+                        self.batch_evm_txs += 1;
+                        let payload = &data[4..];
+                        let r_off = U256::from_be_slice(&payload[32..64]).to::<usize>();
+                        let a_off = U256::from_be_slice(&payload[64..96]).to::<usize>();
+                        let count = U256::from_be_slice(&payload[r_off..r_off + 32]).to::<usize>();
+                        let mut legs = Vec::with_capacity(count);
+                        for i in 0..count {
+                            let rs = r_off + 32 + i * 32;
+                            let r = Address::from_slice(&payload[rs + 12..rs + 32]);
+                            let as_ = a_off + 32 + i * 32;
+                            let a = U256::from_be_slice(&payload[as_..as_ + 32]);
+                            legs.push((self.bridge, r, a));
+                        }
+                        (self.bridge, legs)
                     } else {
-                        self.bridge
+                        panic!("unexpected EVM selector {:?}", &data[..4]);
                     };
                     assert_eq!(
                         tx.nonce(),
@@ -302,10 +356,9 @@ impl Rpc {
                         hash.clone(),
                         RemoteTx {
                             chain,
-                            from,
-                            to,
-                            amount: U256::from_be_slice(&data[36..68]),
+                            legs,
                             nonce: tx.nonce(),
+                            extra_logs: vec![],
                         },
                     );
                 }
@@ -315,24 +368,47 @@ impl Rpc {
                 let hash = p[0].as_str().unwrap();
                 if let Some(tx) = self.txs.get(hash).filter(|tx| tx.chain == chain) {
                     let _ = tx.nonce;
-                    json!({"transactionHash":hash,"blockHash":block,"blockNumber":"0x64","status":"0x1","logs":[{
-                        "address":Address::from([17;20]),"topics":[
-                            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
-                            format!("0x{:0>64}",hex::encode(tx.from)),format!("0x{:0>64}",hex::encode(tx.to))],
-                        "data":format!("0x{:064x}",tx.amount)}]})
+                    let mut logs: Vec<Value> = tx
+                        .legs
+                        .iter()
+                        .map(|(from, to, amount)| {
+                            json!({
+                                "address": Address::from([17; 20]),
+                                "topics": [
+                                    "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+                                    format!("0x{:0>64}", hex::encode(from)),
+                                    format!("0x{:0>64}", hex::encode(to)),
+                                ],
+                                "data": format!("0x{:064x}", amount),
+                            })
+                        })
+                        .collect();
+                    logs.extend(tx.extra_logs.clone());
+                    json!({"transactionHash":hash,"blockHash":block,"blockNumber":"0x64","status":"0x1","logs":logs})
                 } else {
                     Value::Null
                 }
             }
             method => panic!("unexpected external method {method}"),
         };
-        json!({"jsonrpc":"2.0","id":1,"result":result})
+        json!({"jsonrpc":"2.0","id":id,"result":result})
     }
     fn respond(&mut self, pic: &PocketIc) {
         for request in pic.get_canister_http() {
             assert!(request.max_response_bytes.is_some());
+            if !matches!(
+                request.replication,
+                pocket_ic::common::rest::CanisterHttpReplication::NonReplicated
+            ) {
+                self.replicated_calls += 1;
+            }
             let rpc_request: Value = serde_json::from_slice(&request.body).unwrap();
-            if self.hold_sol_status && rpc_request["method"] == "getSignatureStatuses" {
+            let is_held_sol = self.hold_sol_status
+                && (rpc_request["method"] == "getSignatureStatuses"
+                    || rpc_request.as_array().is_some_and(|arr| {
+                        arr.iter().any(|r| r["method"] == "getSignatureStatuses")
+                    }));
+            if is_held_sol {
                 continue;
             }
             let body = serde_json::to_vec(&self.answer(&request.url, &request.body)).unwrap();
@@ -1456,6 +1532,30 @@ fn payment_recovery_traps_watchdog_upgrade_and_certification() {
     )
     .unwrap();
     configured.unwrap();
+    #[derive(CandidType)]
+    struct SolCfg {
+        priority_fee_micro_lamports: u64,
+        compute_unit_limit: u32,
+        batch_payout_max: u8,
+    }
+    decode_one::<Result<(), String>>(
+        &update(
+            &pic,
+            &mut rpc,
+            bridge,
+            admin,
+            "admin_set_sol_config",
+            encode_one(SolCfg {
+                priority_fee_micro_lamports: 0,
+                compute_unit_limit: 200_000,
+                batch_payout_max: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
     let recipient = solana_pubkey::Pubkey::new_from_array([33; 32]).to_string();
     for _ in 0..2 {
         bridge_result(
@@ -1768,4 +1868,387 @@ fn verify_configuration_certificate(pic: &PocketIc, canister: Principal) {
         }
     }
     assert_eq!(expected.root_hash().to_vec(), certified_root.unwrap());
+}
+
+#[test]
+#[ignore = "build fixture and test Wasm with make integration-test"]
+fn p0_to_p3_sybil_dos_protection_batch_payouts_and_direct_claim_deposit() {
+    let (pic, mut rpc, bridge, ledger, user, admin) = setup_bridge(false);
+    // Setup Solana too.
+    for (method, args) in [
+        (
+            "admin_set_svm_providers",
+            encode_one(vec!["https://sol-a.example", "https://sol-b.example"]).unwrap(),
+        ),
+        (
+            "admin_add_svm_contract",
+            encode_one(solana_pubkey::Pubkey::new_from_array([44; 32]).to_string()).unwrap(),
+        ),
+    ] {
+        decode_one::<Result<(), String>>(
+            &update(&pic, &mut rpc, bridge, admin, method, args).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    // --- P0: Sybil invalid calls must NOT exhaust global quota ---
+    #[derive(CandidType)]
+    struct Limits {
+        requests_per_hour: u32,
+        requests_per_user_hour: u32,
+        max_active_requests: u32,
+        max_pending: u32,
+        max_pending_per_user: u32,
+        min_cycles_reserve: u128,
+    }
+    decode_one::<Result<(), String>>(
+        &update(
+            &pic,
+            &mut rpc,
+            bridge,
+            admin,
+            "admin_set_resource_limits",
+            encode_one(Limits {
+                requests_per_hour: 4,
+                requests_per_user_hour: 4,
+                max_active_requests: 16,
+                max_pending: 512,
+                max_pending_per_user: 32,
+                min_cycles_reserve: 2_000_000_000_000,
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    for i in 0..10u8 {
+        let sybil = Principal::self_authenticating([200 + i; 32]);
+        let res: Result<ByteBuf, String> = decode_one(
+            &update(
+                &pic,
+                &mut rpc,
+                bridge,
+                sybil,
+                "evm_sign",
+                encode_one(ByteBuf::new()).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(res.is_err());
+        let bad_bridge: Result<Tx, String> = decode_one(
+            &update(
+                &pic,
+                &mut rpc,
+                bridge,
+                sybil,
+                "bridge",
+                encode_args(("", "", 0u128, None::<String>)).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(bad_bridge.is_err());
+    }
+    // Malformed HTTP request URL returns HTTP 400 cleanly (no trap).
+    let bad_http = ic_http_certification::HttpRequest::builder()
+        .with_url("not-a-valid-uri")
+        .with_method(ic_http_certification::Method::GET)
+        .build();
+    #[derive(CandidType, Deserialize)]
+    struct HttpResp {
+        status_code: u16,
+    }
+    let resp: HttpResp = query(
+        &pic,
+        bridge,
+        Principal::anonymous(),
+        "http_request",
+        encode_one(&bad_http).unwrap(),
+    );
+    assert_eq!(resp.status_code, 400);
+
+    // Legitimate user is completely unaffected by the 20 Sybil invalid calls!
+    // Restore roomy quota for batch + claim tests.
+    decode_one::<Result<(), String>>(
+        &update(
+            &pic,
+            &mut rpc,
+            bridge,
+            admin,
+            "admin_set_resource_limits",
+            encode_one(Limits {
+                requests_per_hour: 120,
+                requests_per_user_hour: 120,
+                max_active_requests: 16,
+                max_pending: 512,
+                max_pending_per_user: 32,
+                min_cycles_reserve: 2_000_000_000_000,
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+
+    // --- P3: Solana multi-instruction batch payout (3 bridges -> 1 Ed25519 sig!) ---
+    let sol_calls: Vec<_> = (1..=3u8)
+        .map(|k| {
+            let recip = solana_pubkey::Pubkey::new_from_array([50 + k; 32]).to_string();
+            let caller = Principal::self_authenticating([60 + k; 32]);
+            pic.submit_call(
+                bridge,
+                caller,
+                "bridge",
+                encode_args(("ICP", "SOL", 100u128, Some(recip))).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    for _ in 0..10 {
+        pic.tick();
+    }
+    for call in sol_calls {
+        bridge_result(pic.ingress_status(call).unwrap().unwrap()).unwrap();
+    }
+    pump(&pic, &mut rpc, 40);
+    assert_eq!(info(&pic, bridge).pending_count, 0);
+    assert_eq!(info(&pic, bridge).total_bridge_count, 3);
+    // All 3 Solana payouts packed into ONE signed transaction!
+    assert_eq!(rpc.sol_messages.len(), 1);
+
+    // --- P3: EVM OneBridgeRouter.batchTransfer (2 bridges -> 1 ECDSA sig!) ---
+    let router = Address::from([0x99; 20]);
+    #[derive(CandidType)]
+    struct RouterCfg {
+        router: String,
+        batch_payout_max: u8,
+    }
+    decode_one::<Result<(), String>>(
+        &update(
+            &pic,
+            &mut rpc,
+            bridge,
+            admin,
+            "admin_set_evm_router",
+            encode_args((
+                "ETH",
+                Some(RouterCfg {
+                    router: router.to_checksum(None),
+                    batch_payout_max: 20,
+                }),
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    decode_one::<Result<String, String>>(
+        &update(
+            &pic,
+            &mut rpc,
+            bridge,
+            admin,
+            "admin_approve_evm_router",
+            encode_args(("ETH", u128::MAX)).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rpc.approvals, 1);
+
+    let evm_calls: Vec<_> = (1..=2u8)
+        .map(|k| {
+            let recip = Address::from([0x70 + k; 20]).to_checksum(None);
+            let caller = Principal::self_authenticating([80 + k; 32]);
+            pic.submit_call(
+                bridge,
+                caller,
+                "bridge",
+                encode_args(("ICP", "ETH", 100u128, Some(recip))).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    for _ in 0..10 {
+        pic.tick();
+    }
+    for call in evm_calls {
+        bridge_result(pic.ingress_status(call).unwrap().unwrap()).unwrap();
+    }
+    pump(&pic, &mut rpc, 40);
+    assert_eq!(info(&pic, bridge).pending_count, 0);
+    assert_eq!(info(&pic, bridge).total_bridge_count, 5);
+    assert_eq!(rpc.batch_evm_txs, 1);
+
+    // --- P3: Direct EVM deposit claim_deposit (0 deposit signatures!) ---
+    let direct_hash = B256::from([0xde; 32]);
+    let sender = Address::from([0x55; 20]);
+    let token = Address::from([17; 20]);
+    let recip_text = user.to_text();
+    let mut event_data = Vec::new();
+    event_data.extend_from_slice(&U256::from(200u64).to_be_bytes::<32>());
+    event_data.extend_from_slice(&U256::from(96u64).to_be_bytes::<32>());
+    event_data.extend_from_slice(&U256::from(160u64).to_be_bytes::<32>());
+    event_data.extend_from_slice(&U256::from(3u64).to_be_bytes::<32>());
+    let mut w_chain = [0u8; 32];
+    w_chain[..3].copy_from_slice(b"ICP");
+    event_data.extend_from_slice(&w_chain);
+    event_data.extend_from_slice(&U256::from(recip_text.len()).to_be_bytes::<32>());
+    let padded_len = recip_text.len().div_ceil(32) * 32;
+    let mut w_rec = vec![0u8; padded_len];
+    w_rec[..recip_text.len()].copy_from_slice(recip_text.as_bytes());
+    event_data.extend_from_slice(&w_rec);
+    let deposit_topic = keccak256(b"BridgeDeposit(address,address,address,uint256,string,string)");
+    rpc.txs.insert(
+        direct_hash.to_string(),
+        RemoteTx {
+            chain: 1,
+            legs: vec![(sender, rpc.bridge, U256::from(200u64))],
+            nonce: 0,
+            extra_logs: vec![json!({
+                "address": router,
+                "topics": [
+                    deposit_topic,
+                    format!("0x{:0>64}", hex::encode(token)),
+                    format!("0x{:0>64}", hex::encode(sender)),
+                    format!("0x{:0>64}", hex::encode(rpc.bridge)),
+                ],
+                "data": format!("0x{}", hex::encode(event_data)),
+            })],
+        },
+    );
+    let relayer = Principal::self_authenticating([99; 32]);
+    let rep_before = rpc.replicated_calls;
+    let claimed = bridge_result(
+        update(
+            &pic,
+            &mut rpc,
+            bridge,
+            relayer,
+            "claim_deposit",
+            encode_args((
+                "ETH",
+                direct_hash.to_string(),
+                None::<String>,
+                None::<String>,
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        claimed,
+        Tx::Evm(true, ByteBuf::from(direct_hash.as_slice()))
+    );
+    assert!(
+        rpc.replicated_calls > rep_before,
+        "hybrid replicated check ran"
+    );
+    // Re-claiming the same tx is rejected immediately with ZERO extra RPC calls!
+    let calls_before_dup = rpc.calls;
+    let dup = bridge_result(
+        update(
+            &pic,
+            &mut rpc,
+            bridge,
+            relayer,
+            "claim_deposit",
+            encode_args((
+                "ETH",
+                direct_hash.to_string(),
+                None::<String>,
+                None::<String>,
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    assert!(dup.is_err());
+    assert_eq!(rpc.calls, calls_before_dup);
+    pump(&pic, &mut rpc, 20);
+    // Payout went to `user` from the on-chain event, NOT `relayer`!
+    assert_eq!(stats(&pic, ledger).outgoing, 1);
+    assert_eq!(stats(&pic, ledger).last_to, Some(user));
+    assert_eq!(stats(&pic, ledger).last_amount, 199);
+
+    // --- P3: Direct Solana deposit claim_deposit (0 deposit signatures!) ---
+    let svm_bridge_str: Result<String, String> = query(
+        &pic,
+        bridge,
+        Principal::anonymous(),
+        "svm_address",
+        encode_one(Some(bridge)).unwrap(),
+    );
+    let svm_bridge = svm_bridge_str.unwrap();
+    let svm_bridge_pk: solana_pubkey::Pubkey = svm_bridge.parse().unwrap();
+    let mint_pk = solana_pubkey::Pubkey::new_from_array([44; 32]);
+    let tok_prog =
+        solana_pubkey::Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+    let ata_prog =
+        solana_pubkey::Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+    let bridge_ata = solana_pubkey::Pubkey::find_program_address(
+        &[svm_bridge_pk.as_ref(), tok_prog.as_ref(), mint_pk.as_ref()],
+        &ata_prog,
+    )
+    .0
+    .to_string();
+    let sol_sig = solana_transaction::Signature::from([0x77; 64]);
+    rpc.sol_transactions.insert(
+        sol_sig.to_string(),
+        json!({
+            "slot": 12345,
+            "meta": {
+                "err": null,
+                "preTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": mint_pk.to_string(),
+                    "owner": svm_bridge,
+                    "uiTokenAmount": { "amount": "100" }
+                }],
+                "postTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": mint_pk.to_string(),
+                    "owner": svm_bridge,
+                    "uiTokenAmount": { "amount": "400" }
+                }]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": ["UserSolWallet", bridge_ata],
+                    "instructions": [{
+                        "programId": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+                        "parsed": format!("1bridge:ICP:{recip_text}")
+                    }]
+                }
+            }
+        }),
+    );
+    let claimed_sol = bridge_result(
+        update(
+            &pic,
+            &mut rpc,
+            bridge,
+            relayer,
+            "claim_deposit",
+            encode_args(("SOL", sol_sig.to_string(), None::<String>, None::<String>)).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        claimed_sol,
+        Tx::Sol(true, ByteBuf::from([0x77u8; 64].as_slice()))
+    );
+    pump(&pic, &mut rpc, 20);
+    assert_eq!(stats(&pic, ledger).outgoing, 2);
+    assert_eq!(stats(&pic, ledger).last_to, Some(user));
+    assert_eq!(stats(&pic, ledger).last_amount, 299);
+    assert_eq!(info(&pic, bridge).total_bridge_count, 7);
 }

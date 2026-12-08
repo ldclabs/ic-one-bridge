@@ -32,12 +32,39 @@ fn http_request(request: HttpRequest<'static>) -> HttpResponse {
     if let Some(response) = crate::http_config::response(&request) {
         return response;
     }
-    let witness = store::state::http_tree_with(|t| {
-        t.witness(&store::state::DEFAULT_CERT_ENTRY, request.url())
-            .expect("get witness failed")
-    });
-
     let certified_data = ic_cdk::api::data_certificate().expect("no data certificate available");
+
+    let req_uri = match parse_uri(request.url()) {
+        Ok(url) => url,
+        Err(err) => {
+            return HttpResponse {
+                status_code: 400,
+                headers: vec![
+                    ("x-content-type-options".to_string(), "nosniff".to_string()),
+                    ("content-type".to_string(), "text/plain".to_string()),
+                ],
+                body: err.into_bytes().into(),
+                upgrade: None,
+            };
+        }
+    };
+
+    let witness = match store::state::http_tree_with(|t| {
+        t.witness(&store::state::DEFAULT_CERT_ENTRY, request.url())
+    }) {
+        Ok(witness) => witness,
+        Err(err) => {
+            return HttpResponse {
+                status_code: 400,
+                headers: vec![
+                    ("x-content-type-options".to_string(), "nosniff".to_string()),
+                    ("content-type".to_string(), "text/plain".to_string()),
+                ],
+                body: format!("invalid request url: {err:?}").into_bytes().into(),
+                upgrade: None,
+            };
+        }
+    };
 
     let mut headers = vec![
         ("x-content-type-options".to_string(), "nosniff".to_string()),
@@ -55,19 +82,6 @@ fn http_request(request: HttpRequest<'static>) -> HttpResponse {
             ),
         ),
     ];
-
-    let req_uri = match parse_uri(request.url()) {
-        Ok(url) => url,
-        Err(err) => {
-            headers.push(("content-type".to_string(), "text/plain".to_string()));
-            return HttpResponse {
-                status_code: 400,
-                headers,
-                body: err.into_bytes().into(),
-                upgrade: None,
-            };
-        }
-    };
 
     let in_cbor = supports_cbor(request.headers());
 

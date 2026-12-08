@@ -33,6 +33,10 @@ impl Drop for InitGuard {
     }
 }
 
+pub fn is_running() -> bool {
+    RUNNING.get()
+}
+
 fn retry_delay(attempt: u32) -> Duration {
     Duration::from_secs((5u64 << attempt.min(6)).min(300))
 }
@@ -61,6 +65,12 @@ pub async fn try_init_public_keys() {
         }
     }
     crate::http_config::refresh();
+    if STATE.with_borrow(|s| s.ledger_verified) {
+        // Schedule only after the whole init pass (including verify_svm_mint)
+        // settles so pending ICP->SOL payouts do not immediately trip a
+        // spurious transient error right after upgrade.
+        schedule_finalize(Duration::ZERO);
+    }
     if retry {
         let attempt = FAILURES.get();
         FAILURES.set(attempt.saturating_add(1));
@@ -152,7 +162,6 @@ async fn verify_ledger_metadata() -> Result<(), InitFailure> {
         s.ledger_minting_account = minting;
         Ok(())
     })?;
-    schedule_finalize(Duration::ZERO);
     Ok(())
 }
 

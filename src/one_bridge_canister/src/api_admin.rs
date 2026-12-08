@@ -148,6 +148,7 @@ async fn admin_add_svm_contract(address: String) -> Result<(), String> {
     let mint = cli.get_mint_config(&address).await?;
     let token_program = Pubkey::try_from(mint.program.as_str()).map_err(|err| err.to_string())?;
 
+    store::clear_svm_caches();
     store::state::with_mut(|s| {
         if s.svm_token_address.0 != Pubkey::default() || s.svm_providers != cli.providers {
             return Err("Solana configuration changed while validation was in flight".into());
@@ -200,15 +201,38 @@ fn check_admin_add_svm_contract(address: &str) -> Result<Pubkey, String> {
 /// chain's own `finalized` block tag has passed it. The tag is the safer
 /// choice on every chain that supports it.
 #[ic_cdk::update(guard = "is_controller")]
-fn admin_set_evm_providers(
+async fn admin_set_evm_providers(
     chain_name: String,
     max_confirmations: u64,
     providers: Vec<String>,
 ) -> Result<(), String> {
     check_evm_providers(&chain_name, max_confirmations, &providers)?;
 
+    // When updating providers for an already-registered chain, verify that two
+    // independent providers report the expected chain_id before switching.
+    let expected_chain_id = store::state::with(|s| {
+        s.evm_token_contracts
+            .get(&chain_name)
+            .map(|(_, _, cid)| *cid)
+    });
+    if let Some(expected) = expected_chain_id {
+        let cli = crate::evm::EvmClient::new(
+            providers.clone(),
+            max_confirmations,
+            crate::outcall::DefaultHttpOutcall,
+        );
+        let actual = cli.chain_id().await?;
+        if actual != expected {
+            return Err(format!(
+                "chain_id mismatch for {chain_name}: got {actual}, expected {expected}"
+            ));
+        }
+    }
+
     crate::outcall::clear_method_cache();
+    store::clear_evm_caches(&chain_name);
     store::state::with_mut(|s| {
+        s.evm_latest_gas.remove(&chain_name);
         s.evm_providers
             .insert(chain_name, (max_confirmations, providers));
         Ok(())
@@ -246,6 +270,7 @@ fn admin_set_svm_providers(providers: Vec<String>) -> Result<(), String> {
     check_providers(&providers)?;
 
     crate::outcall::clear_method_cache();
+    store::clear_svm_caches();
     store::state::with_mut(|s| {
         s.svm_providers = providers;
         Ok(())
@@ -622,4 +647,155 @@ fn validate_admin_set_public_providers(
 ) -> Result<String, String> {
     check_public_providers(&chain, &providers)?;
     pretty_format(&(chain, providers))
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn admin_set_chain_config(chain: String, config: store::ChainConfig) -> Result<(), String> {
+    config.validate()?;
+    store::state::with_mut(|s| {
+        if !s.evm_token_contracts.contains_key(&chain) {
+            return Err("unknown EVM chain".into());
+        }
+        s.chain_configs.insert(chain, config);
+        Ok(())
+    })
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn validate_admin_set_chain_config(
+    chain: String,
+    config: store::ChainConfig,
+) -> Result<String, String> {
+    config.validate()?;
+    if !store::state::with(|s| s.evm_token_contracts.contains_key(&chain)) {
+        return Err("unknown EVM chain".into());
+    }
+    pretty_format(&(chain, config))
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn admin_set_sol_config(config: store::SolConfig) -> Result<(), String> {
+    config.validate()?;
+    store::state::with_mut(|s| {
+        s.sol_config = config;
+        Ok(())
+    })
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn validate_admin_set_sol_config(config: store::SolConfig) -> Result<String, String> {
+    config.validate()?;
+    pretty_format(&(config,))
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn admin_set_evm_router(
+    chain: String,
+    config: Option<store::EvmRouterConfig>,
+) -> Result<(), String> {
+    if let Some(ref cfg) = config {
+        cfg.validate()?;
+    }
+    store::state::with_mut(|s| {
+        if !s.evm_token_contracts.contains_key(&chain) {
+            return Err("unknown EVM chain".into());
+        }
+        if let Some(cfg) = config {
+            let addr = cfg.validate()?;
+            if addr == s.evm_address
+                || s.evm_token_contracts
+                    .get(&chain)
+                    .is_some_and(|(tok, _, _)| *tok == addr)
+            {
+                return Err("router must be distinct from bridge and token addresses".into());
+            }
+            s.evm_routers.insert(chain, cfg);
+        } else {
+            s.evm_routers.remove(&chain);
+        }
+        Ok(())
+    })
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn validate_admin_set_evm_router(
+    chain: String,
+    config: Option<store::EvmRouterConfig>,
+) -> Result<String, String> {
+    if let Some(ref cfg) = config {
+        let addr = cfg.validate()?;
+        store::state::with(|s| {
+            let Some((tok, _, _)) = s.evm_token_contracts.get(&chain) else {
+                return Err("unknown EVM chain".to_string());
+            };
+            if addr == s.evm_address || addr == *tok {
+                return Err("router must be distinct from bridge and token addresses".to_string());
+            }
+            Ok(())
+        })?;
+    } else if !store::state::with(|s| s.evm_token_contracts.contains_key(&chain)) {
+        return Err("unknown EVM chain".into());
+    }
+    pretty_format(&(chain, config))
+}
+
+/// Signs and broadcasts an ERC-20 `approve(router, amount)` transaction from
+/// the bridge EOA for the chain's configured `OneBridgeRouter` (required once
+/// before batched `batchTransfer` payouts can execute).
+#[ic_cdk::update(guard = "is_controller")]
+async fn admin_approve_evm_router(chain: String, amount: u128) -> Result<String, String> {
+    let router = store::state::with(|s| {
+        let cfg = s
+            .evm_routers
+            .get(&chain)
+            .ok_or_else(|| format!("no router configured for chain {chain}"))?;
+        cfg.validate()
+    })?;
+    let signed = store::state::build_erc20_approve_tx(&chain, &router, amount, now_ms()).await?;
+    let store::BridgeTx::Evm(_, hash) = signed.tx else {
+        unreachable!("EVM approve builder returns an EVM tx")
+    };
+    store::state::broadcast_raw(&store::BridgeTarget::Evm(chain), &signed.meta).await?;
+    Ok(alloy_primitives::B256::from(*hash).to_string())
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn validate_admin_approve_evm_router(chain: String, amount: u128) -> Result<String, String> {
+    let router = store::state::with(|s| {
+        s.evm_routers
+            .get(&chain)
+            .ok_or_else(|| format!("no router configured for chain {chain}"))?
+            .validate()
+    })?;
+    pretty_format(&(chain, router.to_checksum(None), amount))
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn admin_set_security_config(config: store::SecurityConfig) -> Result<(), String> {
+    store::state::with_mut(|s| {
+        s.security_config = config;
+        Ok(())
+    })
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn validate_admin_set_security_config(config: store::SecurityConfig) -> Result<String, String> {
+    pretty_format(&(config,))
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn admin_set_wallet_transfer_policy(policy: store::WalletTransferPolicy) -> Result<(), String> {
+    policy.validate()?;
+    store::state::with_mut(|s| {
+        s.wallet_transfer_policy = policy;
+        Ok(())
+    })
+}
+
+#[ic_cdk::update(guard = "is_controller")]
+fn validate_admin_set_wallet_transfer_policy(
+    policy: store::WalletTransferPolicy,
+) -> Result<String, String> {
+    policy.validate()?;
+    pretty_format(&(policy,))
 }

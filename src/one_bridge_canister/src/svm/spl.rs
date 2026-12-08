@@ -5,6 +5,43 @@ use super::types::Pubkey;
 const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 const SYSTEM_PROGRAM_ID: Pubkey = Pubkey::from_str_const("11111111111111111111111111111111");
+const COMPUTE_BUDGET_PROGRAM_ID: Pubkey =
+    Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
+pub const MEMO_PROGRAM_ID: Pubkey =
+    Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+/// `ComputeBudgetInstruction::SetComputeUnitLimit` (discriminant 2, u32 LE).
+pub fn set_compute_unit_limit_instruction(units: u32) -> Instruction {
+    let mut data = Vec::with_capacity(5);
+    data.push(2);
+    data.extend_from_slice(&units.to_le_bytes());
+    Instruction {
+        program_id: COMPUTE_BUDGET_PROGRAM_ID,
+        accounts: vec![],
+        data,
+    }
+}
+
+/// `ComputeBudgetInstruction::SetComputeUnitPrice` (discriminant 3, u64 LE micro-lamports/CU).
+pub fn set_compute_unit_price_instruction(micro_lamports: u64) -> Instruction {
+    let mut data = Vec::with_capacity(9);
+    data.push(3);
+    data.extend_from_slice(&micro_lamports.to_le_bytes());
+    Instruction {
+        program_id: COMPUTE_BUDGET_PROGRAM_ID,
+        accounts: vec![],
+        data,
+    }
+}
+
+/// Priority fee paid in lamports: `ceil(units * micro_lamports / 1_000_000)`.
+pub fn priority_fee_lamports(compute_unit_limit: u32, micro_lamports_per_cu: u64) -> u64 {
+    if compute_unit_limit == 0 || micro_lamports_per_cu == 0 {
+        return 0;
+    }
+    let total = u128::from(compute_unit_limit).saturating_mul(u128::from(micro_lamports_per_cu));
+    u64::try_from(total.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
 
 pub fn get_associated_token_address(
     wallet_address: &Pubkey,
@@ -155,5 +192,28 @@ mod tests {
             get_associated_token_address(&wallet, &usdc_mint, &token_program),
             Pubkey::from_str_const("DHe62eeQVEnNK7vg5xUpDkJm7tuqHadjhvmPRFBG9UPo")
         );
+    }
+
+    #[test]
+    fn compute_budget_instructions_and_priority_fee_math() {
+        let limit = set_compute_unit_limit_instruction(200_000);
+        assert_eq!(limit.program_id, COMPUTE_BUDGET_PROGRAM_ID);
+        assert_eq!(limit.data[0], 2);
+        assert_eq!(
+            u32::from_le_bytes(limit.data[1..5].try_into().unwrap()),
+            200_000
+        );
+
+        let price = set_compute_unit_price_instruction(50_000);
+        assert_eq!(price.program_id, COMPUTE_BUDGET_PROGRAM_ID);
+        assert_eq!(price.data[0], 3);
+        assert_eq!(
+            u64::from_le_bytes(price.data[1..9].try_into().unwrap()),
+            50_000
+        );
+
+        assert_eq!(priority_fee_lamports(200_000, 0), 0);
+        assert_eq!(priority_fee_lamports(200_000, 50_000), 10_000);
+        assert_eq!(priority_fee_lamports(1, 1), 1); // ceiling division
     }
 }

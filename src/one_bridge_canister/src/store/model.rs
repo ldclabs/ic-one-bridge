@@ -1,5 +1,190 @@
 use super::*;
 
+/// Per-EVM-chain tuning parameters. All fields are optional overrides over
+/// chain-ID-inferred defaults.
+#[derive(Clone, Debug, Default, CandidType, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChainConfig {
+    pub erc20_gas_limit: Option<u64>,
+    pub block_time_ms: Option<u64>,
+    pub finality_poll_ms: Option<u64>,
+    pub nonce_window: Option<u8>,
+}
+
+impl ChainConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(gas) = self.erc20_gas_limit {
+            validate_erc20_gas_limit(gas)?;
+        }
+        if let Some(bt) = self.block_time_ms
+            && !(200..=300_000).contains(&bt)
+        {
+            return Err("block_time_ms must be between 200 and 300000".into());
+        }
+        if let Some(fp) = self.finality_poll_ms
+            && !(1_000..=600_000).contains(&fp)
+        {
+            return Err("finality_poll_ms must be between 1000 and 600000".into());
+        }
+        if let Some(w) = self.nonce_window
+            && !(1..=16).contains(&w)
+        {
+            return Err("nonce_window must be between 1 and 16".into());
+        }
+        Ok(())
+    }
+}
+
+/// Optional immutable `OneBridgeRouter` contract per EVM chain for batched
+/// payouts (`batchTransfer`) and direct deposits (`deposit` + `claim_deposit`).
+#[derive(Clone, Debug, CandidType, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvmRouterConfig {
+    pub router: String,
+    pub batch_payout_max: u8,
+}
+
+impl EvmRouterConfig {
+    pub fn validate(&self) -> Result<Address, String> {
+        let addr = Address::parse_checksummed(&self.router, None)
+            .map_err(|err| format!("invalid router address {}: {err:?}", self.router))?;
+        if addr == Address::ZERO {
+            return Err("router address must not be zero".into());
+        }
+        if !(1..=50).contains(&self.batch_payout_max) {
+            return Err("batch_payout_max must be between 1 and 50".into());
+        }
+        Ok(addr)
+    }
+}
+
+/// Solana compute-budget priority fee & multi-instruction batch payout config.
+#[derive(Clone, Debug, CandidType, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SolConfig {
+    pub priority_fee_micro_lamports: u64,
+    pub compute_unit_limit: u32,
+    pub batch_payout_max: u8,
+}
+
+impl Default for SolConfig {
+    fn default() -> Self {
+        Self {
+            priority_fee_micro_lamports: 0,
+            compute_unit_limit: 200_000,
+            batch_payout_max: 8,
+        }
+    }
+}
+
+impl SolConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.priority_fee_micro_lamports > 10_000_000 {
+            return Err("priority_fee_micro_lamports exceeds 10_000_000".into());
+        }
+        if !(20_000..=1_400_000).contains(&self.compute_unit_limit) {
+            return Err("compute_unit_limit must be between 20_000 and 1_400_000".into());
+        }
+        if !(1..=10).contains(&self.batch_payout_max) {
+            return Err("batch_payout_max must be between 1 and 10".into());
+        }
+        Ok(())
+    }
+
+    pub fn priority_fee_lamports(&self) -> u64 {
+        crate::svm::priority_fee_lamports(self.compute_unit_limit, self.priority_fee_micro_lamports)
+    }
+}
+
+/// Hybrid replicated HTTPS outcall policy: routine polling stays single-replica
+/// for low cost, while final deposit confirmations (at or above threshold) and
+/// dead-payout proofs run with full subnet consensus (`is_replicated = true`).
+#[derive(Clone, Debug, CandidType, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecurityConfig {
+    pub replicated_deposit_threshold: Option<u128>,
+    pub replicate_dead_payout_check: bool,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            replicated_deposit_threshold: Some(0),
+            replicate_dead_payout_check: true,
+        }
+    }
+}
+
+impl SecurityConfig {
+    pub fn should_replicate_deposit(&self, icp_amount: u128) -> bool {
+        self.replicated_deposit_threshold
+            .is_some_and(|threshold| icp_amount >= threshold)
+    }
+}
+
+/// Separate quota & optional fee policy for ad-hoc user wallet transfer helpers
+/// (`erc20_transfer*`, `evm_transfer_tx`, `spl_transfer_tx`, `sol_transfer_tx`).
+#[derive(Clone, Debug, CandidType, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletTransferPolicy {
+    pub requests_per_hour: u32,
+    pub requests_per_user_hour: u32,
+    pub cooldown_secs: u64,
+    pub cycles_fee: u128,
+    pub token_fee: u128,
+}
+
+impl Default for WalletTransferPolicy {
+    fn default() -> Self {
+        Self {
+            requests_per_hour: 30,
+            requests_per_user_hour: 4,
+            cooldown_secs: 0,
+            cycles_fee: 0,
+            token_fee: 0,
+        }
+    }
+}
+
+impl WalletTransferPolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.requests_per_hour == 0
+            || self.requests_per_hour > 10_000
+            || self.requests_per_user_hour == 0
+            || self.requests_per_user_hour > self.requests_per_hour
+            || self.cooldown_secs > 3_600
+        {
+            return Err("invalid wallet transfer policy".into());
+        }
+        Ok(())
+    }
+}
+
+/// Additive read-only view returned by `bridge_config()`, preserving `StateInfo`
+/// schema compatibility with v0.6.1.
+#[derive(Clone, Debug, CandidType, Serialize, Deserialize)]
+pub struct BridgeConfigInfo {
+    pub chain_configs: HashMap<String, ChainConfig>,
+    pub evm_routers: HashMap<String, EvmRouterConfig>,
+    pub sol_config: SolConfig,
+    pub security_config: SecurityConfig,
+    pub wallet_transfer_policy: WalletTransferPolicy,
+    pub chain_error_rounds: HashMap<String, u64>,
+    pub paid_bridge_requests_per_hour: u32,
+    pub paid_bridge_requests_per_user_hour: u32,
+}
+
+impl BridgeConfigInfo {
+    pub(super) fn new(s: &State) -> Self {
+        let (paid_global, paid_user) = budget::paid_bridge_limits(&s.resource_limits);
+        Self {
+            chain_configs: s.chain_configs.clone(),
+            evm_routers: s.evm_routers.clone(),
+            sol_config: s.sol_config.clone(),
+            security_config: s.security_config.clone(),
+            wallet_transfer_policy: s.wallet_transfer_policy.clone(),
+            chain_error_rounds: s.chain_error_rounds.clone(),
+            paid_bridge_requests_per_hour: paid_global,
+            paid_bridge_requests_per_user_hour: paid_user,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct State {
     pub key_name: String,
@@ -77,6 +262,62 @@ pub struct State {
     pub resource_limits: ResourceLimits,
     #[serde(default)]
     pub evm_fee_limits: HashMap<String, EvmFeeLimits>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chain_configs: HashMap<String, ChainConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub evm_routers: HashMap<String, EvmRouterConfig>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub sol_config: SolConfig,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub security_config: SecurityConfig,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub wallet_transfer_policy: WalletTransferPolicy,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chain_error_rounds: HashMap<String, u64>,
+}
+
+impl State {
+    pub fn chain_erc20_gas_limit(&self, chain: &str) -> u64 {
+        self.chain_configs
+            .get(chain)
+            .and_then(|c| c.erc20_gas_limit)
+            .unwrap_or(self.erc20_gas_limit)
+    }
+
+    pub fn chain_block_time_ms(&self, chain: &str) -> u64 {
+        if let Some(bt) = self.chain_configs.get(chain).and_then(|c| c.block_time_ms) {
+            return bt;
+        }
+        match self.evm_token_contracts.get(chain).map(|(_, _, id)| *id) {
+            Some(1) => 12_000,                              // Ethereum mainnet
+            Some(56) => 3_000,                              // BNB Chain
+            Some(10 | 8453 | 137 | 42161 | 43114) => 2_000, // Fast L2 / PoS chains
+            _ => 3_000,
+        }
+    }
+
+    pub fn chain_finality_poll_ms(&self, chain: &str) -> u64 {
+        if let Some(fp) = self
+            .chain_configs
+            .get(chain)
+            .and_then(|c| c.finality_poll_ms)
+        {
+            return fp;
+        }
+        match self.evm_token_contracts.get(chain).map(|(_, _, id)| *id) {
+            Some(1) => 60_000, // Ethereum finalized tag (~13 min)
+            Some(56) => 6_000, // BNB fast finality
+            _ => 15_000,
+        }
+    }
+
+    pub fn chain_nonce_window(&self, chain: &str) -> u8 {
+        self.chain_configs
+            .get(chain)
+            .and_then(|c| c.nonce_window)
+            .unwrap_or(4)
+            .clamp(1, 16)
+    }
 }
 
 #[derive(CandidType, Serialize, Deserialize)]
@@ -271,6 +512,12 @@ impl State {
             error_rounds: 0,
             resource_limits: ResourceLimits::default(),
             evm_fee_limits: HashMap::new(),
+            chain_configs: HashMap::new(),
+            evm_routers: HashMap::new(),
+            sol_config: SolConfig::default(),
+            security_config: SecurityConfig::default(),
+            wallet_transfer_policy: WalletTransferPolicy::default(),
+            chain_error_rounds: HashMap::new(),
         }
     }
 }

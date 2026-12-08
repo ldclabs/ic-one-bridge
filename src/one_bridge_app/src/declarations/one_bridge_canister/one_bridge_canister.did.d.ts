@@ -10,6 +10,20 @@ export interface Account {
   'owner' : Principal,
   'subaccount' : [] | [Uint8Array | number[]],
 }
+/**
+ * Additive read-only view returned by `bridge_config()`, preserving `StateInfo`
+ * schema compatibility with v0.6.1.
+ */
+export interface BridgeConfigInfo {
+  'evm_routers' : Array<[string, EvmRouterConfig]>,
+  'sol_config' : SolConfig,
+  'paid_bridge_requests_per_hour' : number,
+  'chain_configs' : Array<[string, ChainConfig]>,
+  'paid_bridge_requests_per_user_hour' : number,
+  'chain_error_rounds' : Array<[string, bigint]>,
+  'security_config' : SecurityConfig,
+  'wallet_transfer_policy' : WalletTransferPolicy,
+}
 export interface BridgeLog {
   'id' : [] | [bigint],
   'to' : BridgeTarget,
@@ -46,6 +60,16 @@ export type BridgeTx = { 'Evm' : [boolean, Uint8Array | number[]] } |
   { 'Sol' : [boolean, Uint8Array | number[]] };
 export type CanisterArgs = { 'Upgrade' : UpgradeArgs } |
   { 'Init' : InitArgs };
+/**
+ * Per-EVM-chain tuning parameters. All fields are optional overrides over
+ * chain-ID-inferred defaults.
+ */
+export interface ChainConfig {
+  'finality_poll_ms' : [] | [bigint],
+  'erc20_gas_limit' : [] | [bigint],
+  'nonce_window' : [] | [number],
+  'block_time_ms' : [] | [bigint],
+}
 export interface DepositPlan {
   'to' : BridgeTarget,
   'fee' : bigint,
@@ -60,6 +84,14 @@ export interface EvmFeeLimits {
   'max_hourly_fee' : bigint,
   'max_fee_per_gas' : bigint,
   'max_transaction_fee' : bigint,
+}
+/**
+ * Optional immutable `OneBridgeRouter` contract per EVM chain for batched
+ * payouts (`batchTransfer`) and direct deposits (`deposit` + `claim_deposit`).
+ */
+export interface EvmRouterConfig {
+  'batch_payout_max' : number,
+  'router' : string,
 }
 export interface InitArgs {
   'resource_limits' : [] | [ResourceLimits],
@@ -146,15 +178,15 @@ export interface ResourceLimits {
 }
 export type Result = { 'Ok' : null } |
   { 'Err' : string };
-export type Result_1 = { 'Ok' : BridgeLog } |
+export type Result_1 = { 'Ok' : string } |
   { 'Err' : string };
-export type Result_2 = { 'Ok' : BridgeTx } |
+export type Result_2 = { 'Ok' : BridgeLog } |
   { 'Err' : string };
-export type Result_3 = { 'Ok' : [string, string] } |
+export type Result_3 = { 'Ok' : BridgeTx } |
   { 'Err' : string };
-export type Result_4 = { 'Ok' : bigint } |
+export type Result_4 = { 'Ok' : [string, string] } |
   { 'Err' : string };
-export type Result_5 = { 'Ok' : string } |
+export type Result_5 = { 'Ok' : bigint } |
   { 'Err' : string };
 export type Result_6 = { 'Ok' : Uint8Array | number[] } |
   { 'Err' : string };
@@ -164,6 +196,23 @@ export type Result_8 = { 'Ok' : StateInfo } |
   { 'Err' : string };
 export type Result_9 = { 'Ok' : Array<OperationInfo> } |
   { 'Err' : string };
+/**
+ * Hybrid replicated HTTPS outcall policy: routine polling stays single-replica
+ * for low cost, while final deposit confirmations (at or above threshold) and
+ * dead-payout proofs run with full subnet consensus (`is_replicated = true`).
+ */
+export interface SecurityConfig {
+  'replicate_dead_payout_check' : boolean,
+  'replicated_deposit_threshold' : [] | [bigint],
+}
+/**
+ * Solana compute-budget priority fee & multi-instruction batch payout config.
+ */
+export interface SolConfig {
+  'priority_fee_micro_lamports' : bigint,
+  'batch_payout_max' : number,
+  'compute_unit_limit' : number,
+}
 export interface SolValidity {
   'blockhash' : string,
   /**
@@ -277,11 +326,29 @@ export interface UpgradeArgs {
   'token_ledger' : [] | [Principal],
   'token_logo' : [] | [string],
   'token_name' : [] | [string],
+  'clear_governance_canister' : [] | [boolean],
+}
+/**
+ * Separate quota & optional fee policy for ad-hoc user wallet transfer helpers
+ * (`erc20_transfer*`, `evm_transfer_tx`, `spl_transfer_tx`, `sol_transfer_tx`).
+ */
+export interface WalletTransferPolicy {
+  'requests_per_user_hour' : number,
+  'cycles_fee' : bigint,
+  'requests_per_hour' : number,
+  'token_fee' : bigint,
+  'cooldown_secs' : bigint,
 }
 export interface _SERVICE {
   'admin_add_bridges' : ActorMethod<[Array<Principal>], Result>,
   'admin_add_evm_contract' : ActorMethod<[string, bigint, string], Result>,
   'admin_add_svm_contract' : ActorMethod<[string], Result>,
+  /**
+   * Signs and broadcasts an ERC-20 `approve(router, amount)` transaction from
+   * the bridge EOA for the chain's configured `OneBridgeRouter` (required once
+   * before batched `batchTransfer` payouts can execute).
+   */
+  'admin_approve_evm_router' : ActorMethod<[string, bigint], Result_1>,
   /**
    * Removes a stuck bridging task from the pending queue and archives it with its
    * error preserved, unblocking the chains it references.
@@ -293,19 +360,19 @@ export interface _SERVICE {
    */
   'admin_close_bridging_task' : ActorMethod<
     [BridgeTx, [] | [boolean]],
-    Result_1
+    Result_2
   >,
   /**
    * Withdraws collected fees under the existing ICP-origin income ceiling.
    * Ledger transfer fees are paid directly by the bridge account.
    */
-  'admin_collect_fees' : ActorMethod<[Principal, bigint], Result_2>,
+  'admin_collect_fees' : ActorMethod<[Principal, bigint], Result_3>,
   /**
    * Fetches whichever of the subnet master keys the canister is still
    * missing, and returns the bridge's EVM and Solana addresses. Bridging that
    * needs a missing key is refused until it is there.
    */
-  'admin_init_public_keys' : ActorMethod<[], Result_3>,
+  'admin_init_public_keys' : ActorMethod<[], Result_4>,
   'admin_operations' : ActorMethod<
     [Principal, number, [] | [bigint]],
     Array<OperationInfo>
@@ -332,7 +399,7 @@ export interface _SERVICE {
    * slow to an hourly cooldown that lifts the pause by itself after a clean
    * round. Use this to lift it right away once the cause has been dealt with.
    */
-  'admin_restart_bridging' : ActorMethod<[], Result_4>,
+  'admin_restart_bridging' : ActorMethod<[], Result_5>,
   /**
    * Drops the outgoing transaction and the error of a stuck bridging task so
    * the next finalization round pays it out afresh, optionally somewhere else.
@@ -348,8 +415,9 @@ export interface _SERVICE {
    */
   'admin_retry_bridging_task' : ActorMethod<
     [BridgeTx, [] | [BridgeTarget], [] | [string]],
-    Result_1
+    Result_2
   >,
+  'admin_set_chain_config' : ActorMethod<[string, ChainConfig], Result>,
   'admin_set_evm_fee_limits' : ActorMethod<[string, EvmFeeLimits], Result>,
   /**
    * Sets the RPC providers of an EVM chain and when a transaction on it counts
@@ -361,27 +429,51 @@ export interface _SERVICE {
     [string, bigint, Array<string>],
     Result
   >,
+  'admin_set_evm_router' : ActorMethod<
+    [string, [] | [EvmRouterConfig]],
+    Result
+  >,
   /**
    * These URLs are intentionally published for browser balance reads. Use only
    * anonymous official endpoints; private core RPC URLs remain separate.
    */
   'admin_set_public_providers' : ActorMethod<[string, Array<string>], Result>,
   'admin_set_resource_limits' : ActorMethod<[ResourceLimits], Result>,
+  'admin_set_security_config' : ActorMethod<[SecurityConfig], Result>,
+  'admin_set_sol_config' : ActorMethod<[SolConfig], Result>,
   'admin_set_svm_providers' : ActorMethod<[Array<string>], Result>,
-  'bridge' : ActorMethod<[string, string, bigint, [] | [string]], Result_2>,
+  'admin_set_wallet_transfer_policy' : ActorMethod<
+    [WalletTransferPolicy],
+    Result
+  >,
+  'bridge' : ActorMethod<[string, string, bigint, [] | [string]], Result_3>,
+  'bridge_config' : ActorMethod<[], BridgeConfigInfo>,
   'bridge_with_id' : ActorMethod<
     [string, string, bigint, [] | [string], Uint8Array | number[]],
-    Result_2
+    Result_3
   >,
   'cancel_operation' : ActorMethod<[bigint], Result>,
-  'erc20_transfer' : ActorMethod<[string, string, bigint], Result_5>,
-  'erc20_transfer_tx' : ActorMethod<[string, string, bigint], Result_5>,
-  'evm_address' : ActorMethod<[[] | [Principal]], Result_5>,
+  /**
+   * Claims a finalized direct deposit sent straight to the bridge address
+   * (`OneBridgeRouter.deposit` on EVM, or SPL transfer + `1bridge:` Memo on
+   * Solana) with zero deposit-side threshold signatures.
+   */
+  'claim_deposit' : ActorMethod<
+    [string, string, [] | [string], [] | [string]],
+    Result_3
+  >,
+  'erc20_transfer' : ActorMethod<[string, string, bigint], Result_1>,
+  'erc20_transfer_tx' : ActorMethod<[string, string, bigint], Result_1>,
+  'evm_address' : ActorMethod<[[] | [Principal]], Result_1>,
+  /**
+   * Authorized `sub_bridges` supply their own threshold-signing cycles, so this
+   * endpoint is isolated from the public subsidized rate limit.
+   */
   'evm_sign' : ActorMethod<[Uint8Array | number[]], Result_6>,
-  'evm_transfer_tx' : ActorMethod<[string, string, bigint], Result_5>,
+  'evm_transfer_tx' : ActorMethod<[string, string, bigint], Result_1>,
   'finalized_logs' : ActorMethod<[number, [] | [bigint]], Result_7>,
   'info' : ActorMethod<[], Result_8>,
-  'my_bridge_log' : ActorMethod<[BridgeTx], Result_1>,
+  'my_bridge_log' : ActorMethod<[BridgeTx], Result_2>,
   'my_finalized_logs' : ActorMethod<[number, [] | [bigint]], Result_7>,
   'my_operations' : ActorMethod<[number, [] | [bigint]], Result_9>,
   'my_pending_logs' : ActorMethod<[], Result_7>,
@@ -395,55 +487,73 @@ export interface _SERVICE {
   /**
    * Deprecated: the same as `resume_operation`, kept for older clients.
    */
-  'resume_deposit' : ActorMethod<[bigint], Result_2>,
-  'resume_operation' : ActorMethod<[bigint], Result_2>,
-  'sol_transfer_tx' : ActorMethod<[string, bigint], Result_5>,
-  'spl_transfer_tx' : ActorMethod<[string, bigint], Result_5>,
-  'svm_address' : ActorMethod<[[] | [Principal]], Result_5>,
-  'validate_admin_add_bridges' : ActorMethod<[Array<Principal>], Result_5>,
+  'resume_deposit' : ActorMethod<[bigint], Result_3>,
+  'resume_operation' : ActorMethod<[bigint], Result_3>,
+  'sol_transfer_tx' : ActorMethod<[string, bigint], Result_1>,
+  'spl_transfer_tx' : ActorMethod<[string, bigint], Result_1>,
+  'svm_address' : ActorMethod<[[] | [Principal]], Result_1>,
+  'validate_admin_add_bridges' : ActorMethod<[Array<Principal>], Result_1>,
   'validate_admin_add_evm_contract' : ActorMethod<
     [string, bigint, string],
-    Result_5
+    Result_1
   >,
-  'validate_admin_add_svm_contract' : ActorMethod<[string], Result_5>,
+  'validate_admin_add_svm_contract' : ActorMethod<[string], Result_1>,
+  'validate_admin_approve_evm_router' : ActorMethod<[string, bigint], Result_1>,
   'validate_admin_close_bridging_task' : ActorMethod<
     [BridgeTx, [] | [boolean]],
-    Result_5
+    Result_1
   >,
-  'validate_admin_collect_fees' : ActorMethod<[Principal, bigint], Result_5>,
-  'validate_admin_init_public_keys' : ActorMethod<[], Result_5>,
-  'validate_admin_recheck_task' : ActorMethod<[BridgeTx], Result_5>,
-  'validate_admin_remove_bridges' : ActorMethod<[Array<Principal>], Result_5>,
+  'validate_admin_collect_fees' : ActorMethod<[Principal, bigint], Result_1>,
+  'validate_admin_init_public_keys' : ActorMethod<[], Result_1>,
+  'validate_admin_recheck_task' : ActorMethod<[BridgeTx], Result_1>,
+  'validate_admin_remove_bridges' : ActorMethod<[Array<Principal>], Result_1>,
   'validate_admin_resolve_legacy_payout' : ActorMethod<
     [BridgeTx, bigint, Resolution, string],
-    Result_5
+    Result_1
   >,
   'validate_admin_resolve_operation' : ActorMethod<
     [bigint, bigint, Resolution, string],
-    Result_5
+    Result_1
   >,
-  'validate_admin_restart_bridging' : ActorMethod<[], Result_5>,
+  'validate_admin_restart_bridging' : ActorMethod<[], Result_1>,
   'validate_admin_retry_bridging_task' : ActorMethod<
     [BridgeTx, [] | [BridgeTarget], [] | [string]],
-    Result_5
+    Result_1
+  >,
+  'validate_admin_set_chain_config' : ActorMethod<
+    [string, ChainConfig],
+    Result_1
   >,
   'validate_admin_set_evm_fee_limits' : ActorMethod<
     [string, EvmFeeLimits],
-    Result_5
+    Result_1
   >,
   'validate_admin_set_evm_providers' : ActorMethod<
     [string, bigint, Array<string>],
-    Result_5
+    Result_1
+  >,
+  'validate_admin_set_evm_router' : ActorMethod<
+    [string, [] | [EvmRouterConfig]],
+    Result_1
   >,
   'validate_admin_set_public_providers' : ActorMethod<
     [string, Array<string>],
-    Result_5
+    Result_1
   >,
   'validate_admin_set_resource_limits' : ActorMethod<
     [ResourceLimits],
-    Result_5
+    Result_1
   >,
-  'validate_admin_set_svm_providers' : ActorMethod<[Array<string>], Result_5>,
+  'validate_admin_set_security_config' : ActorMethod<
+    [SecurityConfig],
+    Result_1
+  >,
+  'validate_admin_set_sol_config' : ActorMethod<[SolConfig], Result_1>,
+  'validate_admin_set_svm_providers' : ActorMethod<[Array<string>], Result_1>,
+  'validate_admin_set_wallet_transfer_policy' : ActorMethod<
+    [WalletTransferPolicy],
+    Result_1
+  >,
 }
 export declare const idlFactory: IDL.InterfaceFactory;
 export declare const init: (args: { IDL: typeof IDL }) => IDL.Type[];

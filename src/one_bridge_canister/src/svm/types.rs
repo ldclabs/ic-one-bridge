@@ -154,6 +154,13 @@ pub fn mint_config(account: &UiAccount) -> Result<MintConfig, String> {
     {
         return Err("mint extensions are not supported; transfer fees and hooks must not change bridge amounts".into());
     }
+    if let Some(space) = account.data.pointer("/space").and_then(Value::as_u64)
+        && space != 82
+    {
+        return Err(format!(
+            "mint account size {space} indicates unsupported extensions (expected 82 bytes)"
+        ));
+    }
     let account_type = account
         .data
         .pointer("/parsed/type")
@@ -178,6 +185,103 @@ pub fn mint_config(account: &UiAccount) -> Result<MintConfig, String> {
         } else {
             170
         },
+    })
+}
+
+/// Verified direct SPL deposit parsed from a finalized `getTransaction` reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedSolDeposit {
+    pub slot: u64,
+    pub amount: u64,
+    pub memos: Vec<String>,
+}
+
+/// Extracts exact SPL token balance increase for `(mint, bridge_owner)` and
+/// all SPL Memo UTF-8 strings from a finalized `jsonParsed` Solana transaction.
+pub fn parse_sol_deposit(
+    tx: &Value,
+    mint: &str,
+    bridge_owner: &str,
+    bridge_ata: &str,
+) -> Result<ParsedSolDeposit, String> {
+    let slot = tx
+        .get("slot")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "transaction missing slot".to_string())?;
+    let meta = tx
+        .get("meta")
+        .ok_or_else(|| "transaction missing meta".to_string())?;
+    if !meta.get("err").is_none_or(Value::is_null) {
+        return Err("Solana transaction failed on chain".into());
+    }
+    let account_keys: Vec<&str> = tx
+        .pointer("/transaction/message/accountKeys")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|k| {
+                    k.as_str()
+                        .or_else(|| k.get("pubkey").and_then(Value::as_str))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let matches_bridge_ata = |entry: &Value| -> Option<u64> {
+        if entry.get("mint").and_then(Value::as_str)? != mint {
+            return None;
+        }
+        let idx = entry.get("accountIndex").and_then(Value::as_u64)? as usize;
+        let owner_ok = entry
+            .get("owner")
+            .and_then(Value::as_str)
+            .is_some_and(|o| o == bridge_owner);
+        let key_ok = account_keys.get(idx).copied() == Some(bridge_ata);
+        if !key_ok || !owner_ok {
+            return None;
+        }
+        entry
+            .pointer("/uiTokenAmount/amount")
+            .and_then(Value::as_str)?
+            .parse::<u64>()
+            .ok()
+    };
+    let pre_amount = meta
+        .get("preTokenBalances")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find_map(matches_bridge_ata))
+        .unwrap_or(0);
+    let post_amount = meta
+        .get("postTokenBalances")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find_map(matches_bridge_ata))
+        .ok_or_else(|| "transaction does not credit the bridge token account".to_string())?;
+    let amount = post_amount
+        .checked_sub(pre_amount)
+        .filter(|delta| *delta > 0)
+        .ok_or_else(|| "transaction delivered zero net tokens to the bridge".to_string())?;
+
+    let memo_program = super::spl::MEMO_PROGRAM_ID.to_string();
+    let legacy_memo_program = "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo";
+    let memos: Vec<String> = tx
+        .pointer("/transaction/message/instructions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|ix| {
+                    let pid = ix.get("programId").and_then(Value::as_str)?;
+                    if pid != memo_program && pid != legacy_memo_program {
+                        return None;
+                    }
+                    ix.get("parsed").and_then(Value::as_str).map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(ParsedSolDeposit {
+        slot,
+        amount,
+        memos,
     })
 }
 
@@ -281,6 +385,60 @@ mod tests {
         let mut not_a_mint = account;
         not_a_mint.data["parsed"]["type"] = json!("account");
         assert!(get_mint_decimals(&not_a_mint).is_err());
+
+        // Non-82-byte mint space rejects unparsed Token-2022 extensions.
+        let oversized = UiAccount {
+            owner: TOKEN_2022_PROGRAM.into(),
+            data: json!({
+                "parsed": { "type": "mint", "info": { "decimals": 8, "isInitialized": true } },
+                "space": 182
+            }),
+        };
+        assert!(mint_config(&oversized).is_err());
+    }
+
+    #[test]
+    fn parse_sol_deposit_extracts_exact_bridge_delta_and_memo() {
+        let tx = json!({
+            "slot": 42_000,
+            "meta": {
+                "err": null,
+                "preTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": "MintAddr",
+                    "owner": "BridgeOwner",
+                    "uiTokenAmount": { "amount": "500" }
+                }],
+                "postTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": "MintAddr",
+                    "owner": "BridgeOwner",
+                    "uiTokenAmount": { "amount": "1500" }
+                }]
+            },
+            "transaction": {
+                "message": {
+                    "accountKeys": ["Sender", "BridgeAta"],
+                    "instructions": [{
+                        "programId": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+                        "parsed": "1bridge:ICP:druyg-tyaaa-aaaaq-aactq-cai"
+                    }]
+                }
+            }
+        });
+        let parsed = parse_sol_deposit(&tx, "MintAddr", "BridgeOwner", "BridgeAta").unwrap();
+        assert_eq!(parsed.slot, 42_000);
+        assert_eq!(parsed.amount, 1_000);
+        assert_eq!(
+            parsed.memos,
+            vec!["1bridge:ICP:druyg-tyaaa-aaaaq-aactq-cai"]
+        );
+
+        // Wrong recipient ATA or failed tx rejected.
+        assert!(parse_sol_deposit(&tx, "MintAddr", "BridgeOwner", "OtherAta").is_err());
+        let mut failed = tx;
+        failed["meta"]["err"] = json!({"InstructionError": [0, "Custom"]});
+        assert!(parse_sol_deposit(&failed, "MintAddr", "BridgeOwner", "BridgeAta").is_err());
     }
 }
 

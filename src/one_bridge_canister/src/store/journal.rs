@@ -187,23 +187,34 @@ thread_local! {
     // The key is owner || caller request ID. It outlives completion and upgrades.
     static REQUEST_IDS: RefCell<StableBTreeMap<Vec<u8>, u64, Memory>> = RefCell::new(StableBTreeMap::init(memory(mem::REQUEST_IDS)));
     static OPEN: RefCell<StableBTreeMap<(u8, u64), (), Memory>> = RefCell::new(StableBTreeMap::init(memory(mem::OPEN_OPERATIONS)));
+    /// Cached count of open non-payout entries (`OPEN` namespace 2), avoiding
+    /// O(N) stable B-tree range scans on every `info()` and `bridge()`.
+    static OPEN_COUNT_CACHE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// In-memory retry backoff for recoverable entries so failed attempts do
+    /// not rewrite `Entry` revision when backing off.
+    static RETRY_AT: RefCell<HashMap<u64, (u32, u64)>> = RefCell::new(HashMap::new());
 }
 
 /// Makes `key` map to `value`, or be absent, writing only when that changes.
-fn set_key<K, V>(map: &mut StableBTreeMap<K, V, Memory>, key: K, value: Option<V>)
+/// Returns `1` if inserted, `-1` if removed, `0` if unchanged.
+fn set_key<K, V>(map: &mut StableBTreeMap<K, V, Memory>, key: K, value: Option<V>) -> i8
 where
     K: Storable + Ord + Clone,
     V: Storable + PartialEq,
 {
     match value {
-        Some(value) => {
-            if map.get(&key).as_ref() != Some(&value) {
+        Some(value) => match map.get(&key) {
+            Some(ref old) if old == &value => 0,
+            Some(_) => {
                 map.insert(key, value);
+                0
             }
-        }
-        None => {
-            map.remove(&key);
-        }
+            None => {
+                map.insert(key, value);
+                1
+            }
+        },
+        None => -i8::from(map.remove(&key).is_some()),
     }
 }
 
@@ -297,15 +308,33 @@ fn sync_open_index(entry: &Entry) {
     let completed_deposit =
         matches!(entry.purpose, Purpose::Deposit(_)) && matches!(entry.phase, Phase::Completed(_));
     let recoverable = open && !payout && (ledger_request || completed_deposit);
-    OPEN.with_borrow_mut(|index| {
+    let delta = OPEN.with_borrow_mut(|index| {
         set_key(index, (0, entry.id), open.then_some(()));
         set_key(index, (1, entry.id), recoverable.then_some(()));
-        set_key(index, (2, entry.id), (open && !payout).then_some(()));
+        set_key(index, (2, entry.id), (open && !payout).then_some(()))
     });
+    if !recoverable {
+        RETRY_AT.with_borrow_mut(|m| {
+            m.remove(&entry.id);
+        });
+    }
+    if delta != 0 {
+        OPEN_COUNT_CACHE.with(|cache| {
+            if let Some(count) = cache.get() {
+                let updated = if delta > 0 {
+                    count.saturating_add(1)
+                } else {
+                    count.saturating_sub(1)
+                };
+                cache.set(Some(updated));
+            }
+        });
+    }
 }
 pub fn unresolved() -> bool {
     OPEN.with_borrow(|open| !open.is_empty())
 }
+#[cfg(test)]
 pub fn open_ids(take: usize) -> Vec<u64> {
     OPEN.with_borrow(|open| {
         open.keys_range((1, 0)..(2, 0))
@@ -314,8 +343,80 @@ pub fn open_ids(take: usize) -> Vec<u64> {
             .collect()
     })
 }
+
+/// Returns up to `take` recoverable operations whose per-operation backoff has
+/// expired, skipping backed-off ones so one stuck operation never starves newer
+/// entries (including governance-reconciled `Completed` external deposits).
+pub fn open_ids_due(now: u64, take: usize) -> Vec<u64> {
+    if take == 0 {
+        return Vec::new();
+    }
+    let candidates: Vec<u64> = OPEN.with_borrow(|open| {
+        open.keys_range((1, 0)..(2, 0))
+            .take(256)
+            .map(|(_, id)| id)
+            .collect()
+    });
+    RETRY_AT.with_borrow(|backoff| {
+        let mut due = Vec::with_capacity(take);
+        for id in candidates {
+            let ready = backoff.get(&id).is_none_or(|(_, at)| *at <= now);
+            if ready {
+                due.push(id);
+                if due.len() == take {
+                    break;
+                }
+            }
+        }
+        due
+    })
+}
+
+/// Earliest `next_retry_at` among recoverable operations, or `None` if none exist.
+pub fn next_recovery_due(now: u64) -> Option<u64> {
+    let candidates: Vec<u64> = OPEN.with_borrow(|open| {
+        open.keys_range((1, 0)..(2, 0))
+            .take(256)
+            .map(|(_, id)| id)
+            .collect()
+    });
+    if candidates.is_empty() {
+        return None;
+    }
+    RETRY_AT.with_borrow(|backoff| {
+        candidates
+            .into_iter()
+            .map(|id| backoff.get(&id).map_or(now, |(_, at)| *at))
+            .min()
+    })
+}
+
+pub fn record_recovery_result(id: u64, ok: bool, now: u64) {
+    RETRY_AT.with_borrow_mut(|backoff| {
+        if ok {
+            backoff.remove(&id);
+        } else {
+            let entry = backoff.entry(id).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            let delay_secs = (5u64.saturating_mul(1u64 << (entry.0 - 1).min(6))).min(300);
+            entry.1 = now.saturating_add(delay_secs * 1_000);
+        }
+    });
+}
+
+pub fn wake_recoveries() {
+    RETRY_AT.with_borrow_mut(HashMap::clear);
+}
+
 pub fn open_count() -> u64 {
-    OPEN.with_borrow(|open| open.range((2, 0)..(3, 0)).count() as u64)
+    OPEN_COUNT_CACHE.with(|cache| {
+        if let Some(count) = cache.get() {
+            return count;
+        }
+        let count = OPEN.with_borrow(|open| open.range((2, 0)..(3, 0)).count() as u64);
+        cache.set(Some(count));
+        count
+    })
 }
 
 /// The owner's unresolved deposit or withdrawal that `wanted` picks.
@@ -511,7 +612,7 @@ pub fn completed(id: u64, tx: BridgeTx) -> Result<BridgeTx, String> {
 pub fn handled(id: u64) {
     if let Some(mut entry) = get(id) {
         entry.handled = true;
-        if matches!(entry.phase, Phase::Completed(_)) {
+        if matches!(entry.phase, Phase::Completed(_) | Phase::Rejected(_)) {
             entry.request = None;
             entry.signed = None;
             entry.signature = None;
@@ -1122,7 +1223,23 @@ mod tests {
         handled(entry.id);
         assert_eq!(get(entry.id).unwrap().revision, 3);
         assert!(!unresolved());
+        assert_eq!(open_count(), 0);
         assert!(open_deposit(entry.owner).is_none());
+    }
+
+    #[test]
+    fn open_ids_due_skips_backed_off_entry_without_starving_newer_operations() {
+        let first = deposit();
+        let second = deposit();
+        assert_eq!(open_ids_due(1_000, 1), vec![first.id]);
+        record_recovery_result(first.id, false, 1_000);
+        // First is now backed off until >= 6_000; second runs immediately!
+        assert_eq!(open_ids_due(1_500, 2), vec![second.id]);
+        // Clearing request on handled Rejected entries keeps storage lean.
+        failed(first.id, "rejected".into(), false, false);
+        handled(first.id);
+        assert!(get(first.id).unwrap().request.is_none());
+        handled(second.id);
     }
 
     #[test]

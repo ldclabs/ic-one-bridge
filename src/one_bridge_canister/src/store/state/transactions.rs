@@ -111,50 +111,105 @@ async fn sign_evm_tx(
     }
 
     let client = evm_client(chain)?;
-    // The reads are independent, so they share one round of outcalls: the
-    // nonce, a gas quote when the cached one is stale, and, for a sender
-    // other than the bridge, the balances it pays with.
-    let gas_is_fresh = gas_updated_at.saturating_add(120_000) >= now_ms;
     let verify_funds = !matches!(funding, Funding::Payout { .. });
-    let gas_quote = async {
-        if gas_is_fresh {
-            Ok(None)
-        } else {
-            futures::future::try_join(client.gas_price(), client.max_priority_fee_per_gas())
-                .await
-                .map(Some)
-        }
-    };
-    let funds = async {
-        if !verify_funds {
-            return Ok(None);
-        }
-        let token_balance = async {
-            match token_transfer {
-                Some(_) => client.erc20_balance_of(&to, &from_addr).await.map(Some),
-                None => Ok(None),
+    let is_payout = matches!(funding, Funding::Payout { .. });
+    let token_contract = token_transfer.map(|_| to);
+
+    // Deduplicate concurrent stale gas refreshes per chain so N simultaneous
+    // callers do not issue 4*N redundant gas outcalls.
+    let mut gas_is_fresh = gas_updated_at.saturating_add(120_000) >= now_ms;
+    let gas_lock = (!gas_is_fresh).then(|| evm_gas_lock(chain));
+    let _gas_guard = if let Some(ref lock) = gas_lock {
+        let guard = lock.lock().await;
+        STATE.with_borrow(|s| {
+            let (ts, gp, tip) = s.evm_latest_gas.get(chain).cloned().unwrap_or_default();
+            if ts.saturating_add(120_000) >= now_ms {
+                gas_is_fresh = true;
+                if let Ok(bumped) = bump_priority_fee(tip)
+                    && let Ok(max_fee) = calculate_max_fee_per_gas(gp, bumped)
+                {
+                    tx.max_priority_fee_per_gas = bumped;
+                    tx.max_fee_per_gas = max_fee;
+                }
             }
-        };
-        futures::future::try_join(client.get_balance(&from_addr), token_balance)
-            .await
-            .map(Some)
+        });
+        if gas_is_fresh { None } else { Some(guard) }
+    } else {
+        None
     };
-    let (nonce, gas_quote, funds) =
-        futures::future::try_join3(client.get_transaction_count(&from_addr), gas_quote, funds)
-            .await?;
-    tx.nonce = nonce;
-    if let Some((gas_price, max_priority_fee_per_gas)) = gas_quote {
+
+    // For bridge EVM payouts, serialize nonce read + allocation + journal
+    // prepare per chain so pipelined nonces never collide and a shallow reorg
+    // or lagging RPC node cannot reuse a live unfinalized payout's nonce.
+    let nonce_lock = is_payout.then(|| evm_nonce_lock(chain));
+    let nonce_lock_guard = match nonce_lock.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+
+    let preflight = client
+        .batch_preflight(
+            &from_addr,
+            token_contract.as_ref(),
+            verify_funds,
+            !gas_is_fresh,
+        )
+        .await?;
+    let exclude_task = match funding {
+        Funding::Payout { task_id, .. } => Some(task_id),
+        _ => None,
+    };
+    let _reserved_nonce = if is_payout {
+        let window = STATE.with_borrow(|s| u64::from(s.chain_nonce_window(chain)));
+        let max_pending = pending::max_live_evm_nonce(chain, exclude_task);
+        let max_reserved = max_reserved_evm_nonce(chain);
+        let highest = match (max_pending, max_reserved) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let next_nonce = match highest {
+            Some(hi) => preflight.nonce.max(hi.saturating_add(1)),
+            None => preflight.nonce,
+        };
+        if next_nonce >= preflight.nonce.saturating_add(window) {
+            return Err(format!(
+                "{chain}: EVM nonce pipeline window ({window}) is full at on-chain nonce {}",
+                preflight.nonce
+            ));
+        }
+        tx.nonce = next_nonce;
+        Some(reserve_evm_nonce(chain, next_nonce))
+    } else {
+        tx.nonce = preflight.nonce;
+        None
+    };
+
+    if let Some((gas_price, max_priority_fee_per_gas)) = preflight.gas_quote {
         tx.max_priority_fee_per_gas = bump_priority_fee(max_priority_fee_per_gas)?;
         tx.max_fee_per_gas = calculate_max_fee_per_gas(gas_price, tx.max_priority_fee_per_gas)?;
         STATE.with_borrow_mut(|s| {
-            s.evm_latest_gas.insert(
-                chain.to_string(),
-                (now_ms, gas_price, max_priority_fee_per_gas),
-            );
-        })
+            let prev_ts = s
+                .evm_latest_gas
+                .get(chain)
+                .map(|(ts, _, _)| *ts)
+                .unwrap_or(0);
+            if now_ms >= prev_ts {
+                s.evm_latest_gas.insert(
+                    chain.to_string(),
+                    (now_ms, gas_price, max_priority_fee_per_gas),
+                );
+            }
+        });
     }
-    if let Some((balance, token_balance)) = funds {
-        check_evm_funds(&from_addr, &tx, balance, token_transfer.zip(token_balance))?;
+    drop(_gas_guard);
+
+    if let Some(balance) = preflight.balance {
+        check_evm_funds(
+            &from_addr,
+            &tx,
+            balance,
+            token_transfer.zip(preflight.token_balance),
+        )?;
     }
 
     signing_run_current(funding)?;
@@ -165,12 +220,12 @@ async fn sign_evm_tx(
         tx.max_fee_per_gas,
         tx.max_priority_fee_per_gas,
     )?;
-    if matches!(funding, Funding::Payout { .. }) {
+    if is_payout {
         budget::reserve_gas(chain, cost, now_ms, fee_limits.max_hourly_fee)?;
     }
     let msg_hash = tx.signature_hash();
-    if let Some(id) = operation {
-        journal::prepare(
+    if let Some(id) = operation
+        && let Err(err) = journal::prepare(
             id,
             journal::Request::Signature {
                 scheme: "ecdsa".into(),
@@ -180,9 +235,15 @@ async fn sign_evm_tx(
                 deadline: TxDeadline::Nonce(tx.nonce),
                 validity: None,
             },
-        )?;
-        journal::start_signature(id)?;
+        )
+        .and_then(|()| journal::start_signature(id).map(|_| ()))
+    {
+        if is_payout {
+            budget::refund_gas(chain, cost, now_ms);
+        }
+        return Err(err);
     }
+    drop(nonce_lock_guard);
     let sig = crate::ecdsa::sign_with_ecdsa_result(
         key_name,
         vec![from.as_slice().to_vec()],
@@ -190,6 +251,9 @@ async fn sign_evm_tx(
     )
     .await
     .map_err(|e| {
+        if is_payout && !e.ambiguous {
+            budget::refund_gas(chain, cost, now_ms);
+        }
         if let Some(id) = operation {
             journal::failed(id, e.message.clone(), e.ambiguous, false);
         }
@@ -277,12 +341,267 @@ pub async fn build_erc20_transfer_tx(
             recipient: *to_addr,
             value: 0,
             input: encode_erc20_transfer(to_addr, value),
-            gas_limit: s.erc20_gas_limit,
+            gas_limit: s.chain_erc20_gas_limit(chain),
             token_transfer: Some(value),
         })
     })?;
 
     sign_evm_tx(chain, from, plan, now_ms, funding).await
+}
+
+/// Builds and signs a one-time ERC-20 `approve(router, amount)` transaction
+/// from the bridge EOA so `OneBridgeRouter.batchTransfer` can pull payouts.
+pub async fn build_erc20_approve_tx(
+    chain: &str,
+    spender: &Address,
+    amount: u128,
+    now_ms: u64,
+) -> Result<SignedTransfer, String> {
+    let bridge = crate::helper::canister_id();
+    let (contract, gas_limit) = STATE.with_borrow(|s| {
+        let (contract, _, _) = s
+            .evm_token_contracts
+            .get(chain)
+            .ok_or_else(|| format!("chain {chain} not found"))?;
+        Ok::<_, String>((*contract, s.chain_erc20_gas_limit(chain)))
+    })?;
+    let plan = EvmTxPlan {
+        to: contract,
+        recipient: *spender,
+        value: 0,
+        input: crate::evm::encode_erc20_approve(spender, amount),
+        gas_limit,
+        token_transfer: None,
+    };
+    sign_evm_tx(chain, &bridge, plan, now_ms, Funding::Verify).await
+}
+
+/// Signs a single `OneBridgeRouter.batchTransfer` transaction paying out
+/// multiple distinct-recipient EVM tasks with ONE threshold ECDSA signature.
+pub async fn build_evm_batch_payout_tx(
+    chain: &str,
+    router: Address,
+    tasks: &mut [BridgeLog],
+    now_ms: u64,
+    run_generation: u64,
+) -> Result<SignedTransfer, String> {
+    if tasks.len() < 2 {
+        return Err("batch payout requires at least 2 tasks".into());
+    }
+    let bridge = crate::helper::canister_id();
+    let (key_name, from_pk, mut tx, gas_updated_at) = STATE.with_borrow(|s| {
+        let (token, decimals, chain_id) = s
+            .evm_token_contracts
+            .get(chain)
+            .ok_or_else(|| format!("chain {chain} not found"))?;
+        let from_pk = derive_public_key(&s.ecdsa_public_key, vec![bridge.as_slice().to_vec()])
+            .map_err(|err| format!("derive_public_key failed: {err}"))?;
+        let (gas_updated_at, gas_price, max_priority_fee_per_gas) =
+            s.evm_latest_gas.get(chain).cloned().unwrap_or_default();
+        let max_priority_fee_per_gas = bump_priority_fee(max_priority_fee_per_gas)?;
+        let max_fee_per_gas = calculate_max_fee_per_gas(gas_price, max_priority_fee_per_gas)?;
+        let mut recipients = Vec::with_capacity(tasks.len());
+        let mut amounts = Vec::with_capacity(tasks.len());
+        let mut seen = HashSet::with_capacity(tasks.len());
+        for task in tasks.iter() {
+            let to = match &task.to_addr {
+                Some(addr) => parse_evm_address(addr)?,
+                None => derive_evm_address(&s.ecdsa_public_key, &task.user)?,
+            };
+            if to == s.evm_address || to == Address::ZERO || !seen.insert(to) {
+                return Err("batch payout recipients must be valid and distinct".into());
+            }
+            let net = bridge_amount_after_fee(task.icp_amount, task.fee)?;
+            let value = convert_amount(net, s.token_decimals, *decimals)?;
+            if value == 0 {
+                return Err("batch payout amount rounds to zero".into());
+            }
+            recipients.push(to);
+            amounts.push(value);
+        }
+        let per_leg = s
+            .chain_erc20_gas_limit(chain)
+            .saturating_sub(15_000)
+            .max(35_000);
+        let gas_limit = 35_000u64
+            .saturating_add(per_leg.saturating_mul(tasks.len() as u64))
+            .min(3_000_000);
+        let input = crate::evm::encode_batch_transfer(token, &recipients, &amounts)?;
+        Ok::<_, String>((
+            s.key_name.clone(),
+            from_pk,
+            TxEip1559 {
+                chain_id: *chain_id,
+                nonce: 0,
+                gas_limit,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                to: router.into(),
+                value: U256::ZERO,
+                input: input.into(),
+                ..Default::default()
+            },
+            gas_updated_at,
+        ))
+    })?;
+    let from_addr = from_pk.to_evm_address()?;
+    let client = evm_client(chain)?;
+
+    let mut gas_is_fresh = gas_updated_at.saturating_add(120_000) >= now_ms;
+    let gas_lock = (!gas_is_fresh).then(|| evm_gas_lock(chain));
+    let _gas_guard = if let Some(ref lock) = gas_lock {
+        let guard = lock.lock().await;
+        STATE.with_borrow(|s| {
+            let (ts, gp, tip) = s.evm_latest_gas.get(chain).cloned().unwrap_or_default();
+            if ts.saturating_add(120_000) >= now_ms {
+                gas_is_fresh = true;
+                if let Ok(bumped) = bump_priority_fee(tip)
+                    && let Ok(max_fee) = calculate_max_fee_per_gas(gp, bumped)
+                {
+                    tx.max_priority_fee_per_gas = bumped;
+                    tx.max_fee_per_gas = max_fee;
+                }
+            }
+        });
+        if gas_is_fresh { None } else { Some(guard) }
+    } else {
+        None
+    };
+
+    let nonce_lock = evm_nonce_lock(chain);
+    let nonce_guard = nonce_lock.lock().await;
+    let preflight = client
+        .batch_preflight(&from_addr, None, false, !gas_is_fresh)
+        .await?;
+    let window = STATE.with_borrow(|s| u64::from(s.chain_nonce_window(chain)));
+    let highest = match (
+        pending::max_live_evm_nonce(chain, None),
+        max_reserved_evm_nonce(chain),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let next_nonce = highest.map_or(preflight.nonce, |hi| {
+        preflight.nonce.max(hi.saturating_add(1))
+    });
+    if next_nonce >= preflight.nonce.saturating_add(window) {
+        return Err(format!(
+            "{chain}: EVM nonce pipeline window ({window}) is full at on-chain nonce {}",
+            preflight.nonce
+        ));
+    }
+    tx.nonce = next_nonce;
+    let _reserved = reserve_evm_nonce(chain, next_nonce);
+
+    if let Some((gas_price, tip)) = preflight.gas_quote {
+        tx.max_priority_fee_per_gas = bump_priority_fee(tip)?;
+        tx.max_fee_per_gas = calculate_max_fee_per_gas(gas_price, tx.max_priority_fee_per_gas)?;
+        STATE.with_borrow_mut(|s| {
+            let prev_ts = s
+                .evm_latest_gas
+                .get(chain)
+                .map(|(ts, _, _)| *ts)
+                .unwrap_or(0);
+            if now_ms >= prev_ts {
+                s.evm_latest_gas
+                    .insert(chain.to_string(), (now_ms, gas_price, tip));
+            }
+        });
+    }
+    drop(_gas_guard);
+
+    if !finalize_run_is_current(run_generation) {
+        return Err("payout round was superseded".into());
+    }
+    for task in tasks.iter() {
+        let live =
+            pending::get(task.task_id).ok_or_else(|| "payout task disappeared".to_string())?;
+        ensure_task_reconciled(&live)?;
+        if live.to_tx.is_some() || live.payout_attempt.is_some() {
+            return Err("batch payout task already claimed".into());
+        }
+    }
+    let fee_limits =
+        STATE.with_borrow(|s| s.evm_fee_limits.get(chain).cloned().unwrap_or_default());
+    let batch_tx_cap = fee_limits
+        .max_transaction_fee
+        .saturating_mul(tasks.len() as u128)
+        .min(fee_limits.max_hourly_fee);
+    let batch_limits = EvmFeeLimits {
+        max_transaction_fee: batch_tx_cap,
+        ..fee_limits
+    };
+    let cost = batch_limits.transaction_cost(
+        tx.gas_limit,
+        tx.max_fee_per_gas,
+        tx.max_priority_fee_per_gas,
+    )?;
+    budget::reserve_gas(chain, cost, now_ms, fee_limits.max_hourly_fee)?;
+
+    let msg_hash = tx.signature_hash();
+    let mut op_ids = Vec::with_capacity(tasks.len());
+    for task in tasks.iter_mut() {
+        let op_id = payout_operation(task, run_generation)
+            .map_err(|_| "payout operation unavailable".to_string())?
+            .ok_or_else(|| "payout round was superseded".to_string())?;
+        journal::prepare(
+            op_id,
+            journal::Request::Signature {
+                scheme: "ecdsa".into(),
+                key_name: key_name.clone(),
+                sender: bridge,
+                message: msg_hash.to_vec().into(),
+                deadline: TxDeadline::Nonce(tx.nonce),
+                validity: None,
+            },
+        )?;
+        journal::start_signature(op_id)?;
+        op_ids.push(op_id);
+    }
+    drop(nonce_guard);
+
+    let sig = crate::ecdsa::sign_with_ecdsa_result(
+        key_name,
+        vec![bridge.as_slice().to_vec()],
+        msg_hash.to_vec(),
+    )
+    .await
+    .map_err(|e| {
+        if !e.ambiguous {
+            budget::refund_gas(chain, cost, now_ms);
+        }
+        for &op_id in &op_ids {
+            journal::failed(op_id, e.message.clone(), e.ambiguous, false);
+        }
+        e.message
+    })?;
+    #[cfg(feature = "test-hooks")]
+    crate::test_hooks::after_signature_reply();
+    if sig.len() != 64 {
+        return Err(format!("invalid ECDSA signature length: {}", sig.len()));
+    }
+    let signature = Signature::new(
+        U256::from_be_slice(&sig[0..32]),
+        U256::from_be_slice(&sig[32..64]),
+        y_parity(msg_hash.as_slice(), &sig, from_pk.public_key.as_slice())?,
+    );
+    let signed = tx.into_signed(signature);
+    let raw = signed.encoded_2718();
+    let transfer = SignedTransfer {
+        tx: BridgeTx::Evm(
+            false,
+            <[u8; 32]>::from(alloy_primitives::keccak256(&raw)).into(),
+        ),
+        meta: TxMeta {
+            deadline: TxDeadline::Nonce(signed.tx().nonce),
+            raw: Some(raw.into()),
+            svm_validity: None,
+        },
+    };
+    for &op_id in &op_ids {
+        journal::record_signed(op_id, &transfer, sig.clone())?;
+    }
+    Ok(transfer)
 }
 
 pub async fn build_evm_transfer_tx(
@@ -366,28 +685,35 @@ pub async fn build_spl_transfer_tx(
 
     let client = svm_client();
     if !matches!(funding, Funding::Payout { .. }) {
-        let (lamports, tokens, to_ata_exists) = futures::future::try_join3(
-            client.get_balance(&from_addr.to_string()),
-            client.get_token_account_balance(&from_ata.to_string()),
-            client.account_exists(&to_ata.to_string()),
-        )
-        .await
-        .map_err(|err| format!("failed to read the balances of {from_addr}: {err}"))?;
+        let is_deposit_to_bridge = matches!(funding, Funding::Deposit(_));
+        let skip_ata_check = is_deposit_to_bridge && BRIDGE_SOL_ATA_EXISTS.get();
+        let to_ata_str = to_ata.to_string();
+        let (lamports, tokens, to_ata_exists) = client
+            .batch_spl_preflight(
+                &from_addr.to_string(),
+                &from_ata.to_string(),
+                (!skip_ata_check).then_some(to_ata_str.as_str()),
+            )
+            .await
+            .map_err(|err| format!("failed to read the balances of {from_addr}: {err}"))?;
+        if is_deposit_to_bridge && to_ata_exists {
+            BRIDGE_SOL_ATA_EXISTS.set(true);
+        }
         if tokens < amount {
             return Err(format!(
                 "address {from_addr} holds {tokens} token units, and the transfer needs {amount}"
             ));
         }
-        // the first instruction opens the recipient's token account when it
-        // is missing, and the fee payer is the one who funds its rent
+        let priority_fee = STATE.with_borrow(|s| s.sol_config.priority_fee_lamports());
+        let base_fee = SOL_TX_FEE_LAMPORTS.saturating_add(priority_fee);
         let needed = if to_ata_exists {
-            SOL_TX_FEE_LAMPORTS
+            base_fee
         } else {
             let size = STATE.with_borrow(|s| s.svm_token_account_size);
             if size == 0 {
                 return Err("create the recipient's token account before withdrawing a legacy mint with unsupported extensions".into());
             }
-            SOL_TX_FEE_LAMPORTS.saturating_add(client.account_rent(size).await?)
+            base_fee.saturating_add(cached_sol_rent(&client, size).await?)
         };
         if lamports < needed {
             return Err(format!(
@@ -402,6 +728,200 @@ pub async fn build_spl_transfer_tx(
     }
 
     sign_svm_tx(client, from, from_addr, &ixs, funding).await
+}
+
+/// Packs up to `sol_config.batch_payout_max` finalized Solana payouts into ONE
+/// multi-instruction Solana transaction (1 threshold Ed25519 signature, zero
+/// custom Solana program). Dynamically enforces the 1,232-byte wire MTU.
+pub async fn build_spl_batch_payout_tx(
+    tasks: &mut [BridgeLog],
+    run_generation: u64,
+) -> Result<(SignedTransfer, usize), String> {
+    if tasks.len() < 2 {
+        return Err("Solana batch payout requires at least 2 tasks".into());
+    }
+    let bridge = crate::helper::canister_id();
+    let (key_name, from_addr, from_ata, mint_pubkey, decimals, token_program_id, sol_config) =
+        STATE.with_borrow(|s| {
+            if !s.svm_mint_verified {
+                return Err("SOL mint has not passed the supported-token checks".to_string());
+            }
+            let (mint_pubkey, decimals, token_program_id) = s.svm_token_address;
+            if mint_pubkey == Pubkey::default()
+                || ![crate::svm::TOKEN_PROGRAM, crate::svm::TOKEN_2022_PROGRAM]
+                    .contains(&token_program_id.to_string().as_str())
+            {
+                return Err("unsupported SOL token program".into());
+            }
+            let from_addr = derive_svm_address(&s.ed25519_public_key, &bridge)?;
+            let from_ata =
+                get_associated_token_address(&from_addr, &mint_pubkey, &token_program_id);
+            Ok::<_, String>((
+                s.key_name.clone(),
+                from_addr,
+                from_ata,
+                mint_pubkey,
+                decimals,
+                token_program_id,
+                s.sol_config.clone(),
+            ))
+        })?;
+
+    let client = svm_client();
+    let blockhash = cached_sol_blockhash(&client)
+        .await
+        .map_err(|err| format!("failed to get latest blockhash, error: {err}"))?;
+    let bh_hash = blockhash.to_hash()?;
+
+    let mut legs: Vec<(Pubkey, Pubkey, u64)> = Vec::with_capacity(tasks.len());
+    STATE.with_borrow(|s| {
+        for task in tasks.iter() {
+            let to_addr = match &task.to_addr {
+                Some(addr) => {
+                    Pubkey::from_str(addr).map_err(|_| format!("invalid SOL to_addr: {addr}"))?
+                }
+                None => derive_svm_address(&s.ed25519_public_key, &task.user)?,
+            };
+            if to_addr == from_addr {
+                return Err("from and to cannot be the same".into());
+            }
+            let net = bridge_amount_after_fee(task.icp_amount, task.fee)?;
+            let amt = convert_amount(net, s.token_decimals, decimals)?;
+            if amt == 0 {
+                return Err("SOL batch payout amount rounds to zero".into());
+            }
+            let amt: u64 = amt
+                .try_into()
+                .map_err(|_| format!("amount is too large: {amt}"))?;
+            let to_ata = get_associated_token_address(&to_addr, &mint_pubkey, &token_program_id);
+            legs.push((to_addr, to_ata, amt));
+        }
+        Ok::<_, String>(())
+    })?;
+
+    let build_message = |count: usize| -> Result<(Message, Vec<u8>), String> {
+        let mut instructions = Vec::new();
+        if sol_config.priority_fee_micro_lamports > 0 {
+            let scaled_cu = sol_config
+                .compute_unit_limit
+                .saturating_mul(count as u32)
+                .min(1_400_000);
+            instructions.push(crate::svm::set_compute_unit_limit_instruction(scaled_cu));
+            instructions.push(crate::svm::set_compute_unit_price_instruction(
+                sol_config.priority_fee_micro_lamports,
+            ));
+        }
+        let mut created_atas = BTreeSet::new();
+        for &(to_addr, to_ata, amt) in &legs[..count] {
+            if created_atas.insert(to_ata) {
+                instructions.push(create_associated_token_account_idempotent(
+                    &from_addr,
+                    &to_addr,
+                    &to_ata,
+                    &mint_pubkey,
+                    &token_program_id,
+                ));
+            }
+            instructions.push(transfer_checked_instruction(
+                &token_program_id,
+                &from_ata,
+                &mint_pubkey,
+                &to_ata,
+                &from_addr,
+                &[],
+                amt,
+                decimals,
+            ));
+        }
+        let leader_id = tasks[0].task_id;
+        instructions.push(Instruction {
+            program_id: crate::svm::MEMO_PROGRAM_ID,
+            accounts: vec![],
+            data: format!("1bridge:batch:{leader_id}:{count}").into_bytes(),
+        });
+        let message = Message::new_with_blockhash(&instructions, Some(&from_addr), &bh_hash);
+        let msg = bincode::serialize(&message).map_err(|err| err.to_string())?;
+        Ok((message, msg))
+    };
+
+    let mut chosen = tasks.len().min(usize::from(sol_config.batch_payout_max));
+    let (message, msg) = loop {
+        if chosen < 2 {
+            return Err("Solana batch instructions exceed packet MTU".into());
+        }
+        let (message, msg) = build_message(chosen)?;
+        if msg.len() + 65 <= 1_200 {
+            break (message, msg);
+        }
+        chosen -= 1;
+    };
+
+    if !finalize_run_is_current(run_generation) {
+        return Err("payout round was superseded".into());
+    }
+    for task in tasks[..chosen].iter() {
+        let live =
+            pending::get(task.task_id).ok_or_else(|| "payout task disappeared".to_string())?;
+        ensure_task_reconciled(&live)?;
+        if live.to_tx.is_some() || live.payout_attempt.is_some() {
+            return Err("Solana batch task already claimed".into());
+        }
+    }
+    let mut op_ids = Vec::with_capacity(chosen);
+    for task in tasks[..chosen].iter_mut() {
+        let op_id = payout_operation(task, run_generation)
+            .map_err(|_| "payout operation unavailable".to_string())?
+            .ok_or_else(|| "payout round was superseded".to_string())?;
+        journal::prepare(
+            op_id,
+            journal::Request::Signature {
+                scheme: "ed25519".into(),
+                key_name: key_name.clone(),
+                sender: bridge,
+                message: msg.clone().into(),
+                deadline: TxDeadline::BlockHeight(blockhash.last_valid_block_height),
+                validity: Some(blockhash.clone().into()),
+            },
+        )?;
+        journal::start_signature(op_id)?;
+        op_ids.push(op_id);
+    }
+
+    let sig =
+        crate::schnorr::sign_with_schnorr_result(key_name, vec![bridge.as_slice().to_vec()], msg)
+            .await
+            .map_err(|e| {
+                for &op_id in &op_ids {
+                    journal::failed(op_id, e.message.clone(), e.ambiguous, false);
+                }
+                e.message
+            })?;
+    #[cfg(feature = "test-hooks")]
+    crate::test_hooks::after_signature_reply();
+    let signature: [u8; 64] = sig
+        .try_into()
+        .map_err(|_| "invalid signature length".to_string())?;
+    let transaction = Transaction {
+        message,
+        signatures: vec![signature.into()],
+    };
+    let validity: SolValidity = blockhash.into();
+    let transfer = SignedTransfer {
+        tx: BridgeTx::Sol(false, signature.into()),
+        meta: TxMeta {
+            deadline: TxDeadline::BlockHeight(validity.last_valid_block_height),
+            raw: Some(
+                bincode::serialize(&transaction)
+                    .map_err(|e| e.to_string())?
+                    .into(),
+            ),
+            svm_validity: Some(validity),
+        },
+    };
+    for &op_id in &op_ids {
+        journal::record_signed(op_id, &transfer, signature.to_vec())?;
+    }
+    Ok((transfer, chosen))
 }
 
 pub async fn build_sol_transfer_tx(
@@ -427,7 +947,10 @@ pub async fn build_sol_transfer_tx(
     let client = svm_client();
     if !matches!(funding, Funding::Payout { .. }) {
         let lamports = client.get_balance(&from_addr.to_string()).await?;
-        let needed = sol_amount.saturating_add(SOL_TX_FEE_LAMPORTS);
+        let priority_fee = STATE.with_borrow(|s| s.sol_config.priority_fee_lamports());
+        let needed = sol_amount
+            .saturating_add(SOL_TX_FEE_LAMPORTS)
+            .saturating_add(priority_fee);
         if lamports < needed {
             return Err(format!(
                 "address {from_addr} holds {lamports} lamports, and the transfer needs {needed} with its fee"
@@ -449,16 +972,24 @@ async fn sign_svm_tx(
     funding: Funding,
 ) -> Result<SignedTransfer, String> {
     let operation = signing_operation(funding)?;
-    let key_name = STATE.with_borrow(|s| s.key_name.clone());
-    let blockhash = client
-        .get_latest_blockhash()
+    let (key_name, sol_config) = STATE.with_borrow(|s| (s.key_name.clone(), s.sol_config.clone()));
+    let blockhash = cached_sol_blockhash(&client)
         .await
         .map_err(|err| format!("failed to get latest blockhash, error: {err}"))?;
 
     let message_id = operation.unwrap_or_else(pending::next_id);
-    let mut instructions = ixs.to_vec();
+    let mut instructions = Vec::with_capacity(ixs.len() + 3);
+    if sol_config.priority_fee_micro_lamports > 0 {
+        instructions.push(crate::svm::set_compute_unit_limit_instruction(
+            sol_config.compute_unit_limit,
+        ));
+        instructions.push(crate::svm::set_compute_unit_price_instruction(
+            sol_config.priority_fee_micro_lamports,
+        ));
+    }
+    instructions.extend_from_slice(ixs);
     instructions.push(Instruction {
-        program_id: Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"),
+        program_id: crate::svm::MEMO_PROGRAM_ID,
         accounts: vec![],
         data: format!("1bridge:{message_id}").into_bytes(),
     });

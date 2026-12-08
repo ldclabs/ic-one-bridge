@@ -17,6 +17,7 @@ export const idlFactory = ({ IDL }) => {
     'token_ledger' : IDL.Opt(IDL.Principal),
     'token_logo' : IDL.Opt(IDL.Text),
     'token_name' : IDL.Opt(IDL.Text),
+    'clear_governance_canister' : IDL.Opt(IDL.Bool),
   });
   const InitArgs = IDL.Record({
     'resource_limits' : IDL.Opt(ResourceLimits),
@@ -36,6 +37,7 @@ export const idlFactory = ({ IDL }) => {
     'Init' : InitArgs,
   });
   const Result = IDL.Variant({ 'Ok' : IDL.Null, 'Err' : IDL.Text });
+  const Result_1 = IDL.Variant({ 'Ok' : IDL.Text, 'Err' : IDL.Text });
   const BridgeTx = IDL.Variant({
     'Evm' : IDL.Tuple(IDL.Bool, IDL.Vec(IDL.Nat8)),
     'Icp' : IDL.Tuple(IDL.Bool, IDL.Nat64),
@@ -95,9 +97,9 @@ export const idlFactory = ({ IDL }) => {
     'runtime' : IDL.Opt(LogRuntime),
     'finalized_at' : IDL.Nat64,
   });
-  const Result_1 = IDL.Variant({ 'Ok' : BridgeLog, 'Err' : IDL.Text });
-  const Result_2 = IDL.Variant({ 'Ok' : BridgeTx, 'Err' : IDL.Text });
-  const Result_3 = IDL.Variant({
+  const Result_2 = IDL.Variant({ 'Ok' : BridgeLog, 'Err' : IDL.Text });
+  const Result_3 = IDL.Variant({ 'Ok' : BridgeTx, 'Err' : IDL.Text });
+  const Result_4 = IDL.Variant({
     'Ok' : IDL.Tuple(IDL.Text, IDL.Text),
     'Err' : IDL.Text,
   });
@@ -175,14 +177,49 @@ export const idlFactory = ({ IDL }) => {
     'revision' : IDL.Nat64,
     'reconciliation' : IDL.Opt(Reconciliation),
   });
-  const Result_4 = IDL.Variant({ 'Ok' : IDL.Nat64, 'Err' : IDL.Text });
+  const Result_5 = IDL.Variant({ 'Ok' : IDL.Nat64, 'Err' : IDL.Text });
+  const ChainConfig = IDL.Record({
+    'finality_poll_ms' : IDL.Opt(IDL.Nat64),
+    'erc20_gas_limit' : IDL.Opt(IDL.Nat64),
+    'nonce_window' : IDL.Opt(IDL.Nat8),
+    'block_time_ms' : IDL.Opt(IDL.Nat64),
+  });
   const EvmFeeLimits = IDL.Record({
     'max_priority_fee_per_gas' : IDL.Nat,
     'max_hourly_fee' : IDL.Nat,
     'max_fee_per_gas' : IDL.Nat,
     'max_transaction_fee' : IDL.Nat,
   });
-  const Result_5 = IDL.Variant({ 'Ok' : IDL.Text, 'Err' : IDL.Text });
+  const EvmRouterConfig = IDL.Record({
+    'batch_payout_max' : IDL.Nat8,
+    'router' : IDL.Text,
+  });
+  const SecurityConfig = IDL.Record({
+    'replicate_dead_payout_check' : IDL.Bool,
+    'replicated_deposit_threshold' : IDL.Opt(IDL.Nat),
+  });
+  const SolConfig = IDL.Record({
+    'priority_fee_micro_lamports' : IDL.Nat64,
+    'batch_payout_max' : IDL.Nat8,
+    'compute_unit_limit' : IDL.Nat32,
+  });
+  const WalletTransferPolicy = IDL.Record({
+    'requests_per_user_hour' : IDL.Nat32,
+    'cycles_fee' : IDL.Nat,
+    'requests_per_hour' : IDL.Nat32,
+    'token_fee' : IDL.Nat,
+    'cooldown_secs' : IDL.Nat64,
+  });
+  const BridgeConfigInfo = IDL.Record({
+    'evm_routers' : IDL.Vec(IDL.Tuple(IDL.Text, EvmRouterConfig)),
+    'sol_config' : SolConfig,
+    'paid_bridge_requests_per_hour' : IDL.Nat32,
+    'chain_configs' : IDL.Vec(IDL.Tuple(IDL.Text, ChainConfig)),
+    'paid_bridge_requests_per_user_hour' : IDL.Nat32,
+    'chain_error_rounds' : IDL.Vec(IDL.Tuple(IDL.Text, IDL.Nat64)),
+    'security_config' : SecurityConfig,
+    'wallet_transfer_policy' : WalletTransferPolicy,
+  });
   const Result_6 = IDL.Variant({ 'Ok' : IDL.Vec(IDL.Nat8), 'Err' : IDL.Text });
   const Result_7 = IDL.Variant({ 'Ok' : IDL.Vec(BridgeLog), 'Err' : IDL.Text });
   const StateRuntimeInfo = IDL.Record({
@@ -246,13 +283,14 @@ export const idlFactory = ({ IDL }) => {
         [],
       ),
     'admin_add_svm_contract' : IDL.Func([IDL.Text], [Result], []),
+    'admin_approve_evm_router' : IDL.Func([IDL.Text, IDL.Nat], [Result_1], []),
     'admin_close_bridging_task' : IDL.Func(
         [BridgeTx, IDL.Opt(IDL.Bool)],
-        [Result_1],
+        [Result_2],
         [],
       ),
-    'admin_collect_fees' : IDL.Func([IDL.Principal, IDL.Nat], [Result_2], []),
-    'admin_init_public_keys' : IDL.Func([], [Result_3], []),
+    'admin_collect_fees' : IDL.Func([IDL.Principal, IDL.Nat], [Result_3], []),
+    'admin_init_public_keys' : IDL.Func([], [Result_4], []),
     'admin_operations' : IDL.Func(
         [IDL.Principal, IDL.Nat32, IDL.Opt(IDL.Nat64)],
         [IDL.Vec(OperationInfo)],
@@ -270,12 +308,13 @@ export const idlFactory = ({ IDL }) => {
         [Result],
         [],
       ),
-    'admin_restart_bridging' : IDL.Func([], [Result_4], []),
+    'admin_restart_bridging' : IDL.Func([], [Result_5], []),
     'admin_retry_bridging_task' : IDL.Func(
         [BridgeTx, IDL.Opt(BridgeTarget), IDL.Opt(IDL.Text)],
-        [Result_1],
+        [Result_2],
         [],
       ),
+    'admin_set_chain_config' : IDL.Func([IDL.Text, ChainConfig], [Result], []),
     'admin_set_evm_fee_limits' : IDL.Func(
         [IDL.Text, EvmFeeLimits],
         [Result],
@@ -286,40 +325,58 @@ export const idlFactory = ({ IDL }) => {
         [Result],
         [],
       ),
+    'admin_set_evm_router' : IDL.Func(
+        [IDL.Text, IDL.Opt(EvmRouterConfig)],
+        [Result],
+        [],
+      ),
     'admin_set_public_providers' : IDL.Func(
         [IDL.Text, IDL.Vec(IDL.Text)],
         [Result],
         [],
       ),
     'admin_set_resource_limits' : IDL.Func([ResourceLimits], [Result], []),
+    'admin_set_security_config' : IDL.Func([SecurityConfig], [Result], []),
+    'admin_set_sol_config' : IDL.Func([SolConfig], [Result], []),
     'admin_set_svm_providers' : IDL.Func([IDL.Vec(IDL.Text)], [Result], []),
-    'bridge' : IDL.Func(
-        [IDL.Text, IDL.Text, IDL.Nat, IDL.Opt(IDL.Text)],
-        [Result_2],
+    'admin_set_wallet_transfer_policy' : IDL.Func(
+        [WalletTransferPolicy],
+        [Result],
         [],
       ),
+    'bridge' : IDL.Func(
+        [IDL.Text, IDL.Text, IDL.Nat, IDL.Opt(IDL.Text)],
+        [Result_3],
+        [],
+      ),
+    'bridge_config' : IDL.Func([], [BridgeConfigInfo], ['query']),
     'bridge_with_id' : IDL.Func(
         [IDL.Text, IDL.Text, IDL.Nat, IDL.Opt(IDL.Text), IDL.Vec(IDL.Nat8)],
-        [Result_2],
+        [Result_3],
         [],
       ),
     'cancel_operation' : IDL.Func([IDL.Nat64], [Result], []),
-    'erc20_transfer' : IDL.Func([IDL.Text, IDL.Text, IDL.Nat], [Result_5], []),
-    'erc20_transfer_tx' : IDL.Func(
-        [IDL.Text, IDL.Text, IDL.Nat],
-        [Result_5],
+    'claim_deposit' : IDL.Func(
+        [IDL.Text, IDL.Text, IDL.Opt(IDL.Text), IDL.Opt(IDL.Text)],
+        [Result_3],
         [],
       ),
-    'evm_address' : IDL.Func([IDL.Opt(IDL.Principal)], [Result_5], ['query']),
+    'erc20_transfer' : IDL.Func([IDL.Text, IDL.Text, IDL.Nat], [Result_1], []),
+    'erc20_transfer_tx' : IDL.Func(
+        [IDL.Text, IDL.Text, IDL.Nat],
+        [Result_1],
+        [],
+      ),
+    'evm_address' : IDL.Func([IDL.Opt(IDL.Principal)], [Result_1], ['query']),
     'evm_sign' : IDL.Func([IDL.Vec(IDL.Nat8)], [Result_6], []),
-    'evm_transfer_tx' : IDL.Func([IDL.Text, IDL.Text, IDL.Nat], [Result_5], []),
+    'evm_transfer_tx' : IDL.Func([IDL.Text, IDL.Text, IDL.Nat], [Result_1], []),
     'finalized_logs' : IDL.Func(
         [IDL.Nat32, IDL.Opt(IDL.Nat64)],
         [Result_7],
         ['query'],
       ),
     'info' : IDL.Func([], [Result_8], ['query']),
-    'my_bridge_log' : IDL.Func([BridgeTx], [Result_1], ['query']),
+    'my_bridge_log' : IDL.Func([BridgeTx], [Result_2], ['query']),
     'my_finalized_logs' : IDL.Func(
         [IDL.Nat32, IDL.Opt(IDL.Nat64)],
         [Result_7],
@@ -343,78 +400,104 @@ export const idlFactory = ({ IDL }) => {
         ['query'],
       ),
     'recheck_task' : IDL.Func([BridgeTx], [Result], []),
-    'resume_deposit' : IDL.Func([IDL.Nat64], [Result_2], []),
-    'resume_operation' : IDL.Func([IDL.Nat64], [Result_2], []),
-    'sol_transfer_tx' : IDL.Func([IDL.Text, IDL.Nat64], [Result_5], []),
-    'spl_transfer_tx' : IDL.Func([IDL.Text, IDL.Nat], [Result_5], []),
-    'svm_address' : IDL.Func([IDL.Opt(IDL.Principal)], [Result_5], ['query']),
+    'resume_deposit' : IDL.Func([IDL.Nat64], [Result_3], []),
+    'resume_operation' : IDL.Func([IDL.Nat64], [Result_3], []),
+    'sol_transfer_tx' : IDL.Func([IDL.Text, IDL.Nat64], [Result_1], []),
+    'spl_transfer_tx' : IDL.Func([IDL.Text, IDL.Nat], [Result_1], []),
+    'svm_address' : IDL.Func([IDL.Opt(IDL.Principal)], [Result_1], ['query']),
     'validate_admin_add_bridges' : IDL.Func(
         [IDL.Vec(IDL.Principal)],
-        [Result_5],
+        [Result_1],
         [],
       ),
     'validate_admin_add_evm_contract' : IDL.Func(
         [IDL.Text, IDL.Nat64, IDL.Text],
-        [Result_5],
+        [Result_1],
         [],
       ),
-    'validate_admin_add_svm_contract' : IDL.Func([IDL.Text], [Result_5], []),
+    'validate_admin_add_svm_contract' : IDL.Func([IDL.Text], [Result_1], []),
+    'validate_admin_approve_evm_router' : IDL.Func(
+        [IDL.Text, IDL.Nat],
+        [Result_1],
+        [],
+      ),
     'validate_admin_close_bridging_task' : IDL.Func(
         [BridgeTx, IDL.Opt(IDL.Bool)],
-        [Result_5],
+        [Result_1],
         [],
       ),
     'validate_admin_collect_fees' : IDL.Func(
         [IDL.Principal, IDL.Nat],
-        [Result_5],
+        [Result_1],
         [],
       ),
-    'validate_admin_init_public_keys' : IDL.Func([], [Result_5], []),
-    'validate_admin_recheck_task' : IDL.Func([BridgeTx], [Result_5], []),
+    'validate_admin_init_public_keys' : IDL.Func([], [Result_1], []),
+    'validate_admin_recheck_task' : IDL.Func([BridgeTx], [Result_1], []),
     'validate_admin_remove_bridges' : IDL.Func(
         [IDL.Vec(IDL.Principal)],
-        [Result_5],
+        [Result_1],
         [],
       ),
     'validate_admin_resolve_legacy_payout' : IDL.Func(
         [BridgeTx, IDL.Nat64, Resolution, IDL.Text],
-        [Result_5],
+        [Result_1],
         [],
       ),
     'validate_admin_resolve_operation' : IDL.Func(
         [IDL.Nat64, IDL.Nat64, Resolution, IDL.Text],
-        [Result_5],
+        [Result_1],
         [],
       ),
-    'validate_admin_restart_bridging' : IDL.Func([], [Result_5], []),
+    'validate_admin_restart_bridging' : IDL.Func([], [Result_1], []),
     'validate_admin_retry_bridging_task' : IDL.Func(
         [BridgeTx, IDL.Opt(BridgeTarget), IDL.Opt(IDL.Text)],
-        [Result_5],
+        [Result_1],
+        [],
+      ),
+    'validate_admin_set_chain_config' : IDL.Func(
+        [IDL.Text, ChainConfig],
+        [Result_1],
         [],
       ),
     'validate_admin_set_evm_fee_limits' : IDL.Func(
         [IDL.Text, EvmFeeLimits],
-        [Result_5],
+        [Result_1],
         [],
       ),
     'validate_admin_set_evm_providers' : IDL.Func(
         [IDL.Text, IDL.Nat64, IDL.Vec(IDL.Text)],
-        [Result_5],
+        [Result_1],
+        [],
+      ),
+    'validate_admin_set_evm_router' : IDL.Func(
+        [IDL.Text, IDL.Opt(EvmRouterConfig)],
+        [Result_1],
         [],
       ),
     'validate_admin_set_public_providers' : IDL.Func(
         [IDL.Text, IDL.Vec(IDL.Text)],
-        [Result_5],
+        [Result_1],
         [],
       ),
     'validate_admin_set_resource_limits' : IDL.Func(
         [ResourceLimits],
-        [Result_5],
+        [Result_1],
         [],
       ),
+    'validate_admin_set_security_config' : IDL.Func(
+        [SecurityConfig],
+        [Result_1],
+        [],
+      ),
+    'validate_admin_set_sol_config' : IDL.Func([SolConfig], [Result_1], []),
     'validate_admin_set_svm_providers' : IDL.Func(
         [IDL.Vec(IDL.Text)],
-        [Result_5],
+        [Result_1],
+        [],
+      ),
+    'validate_admin_set_wallet_transfer_policy' : IDL.Func(
+        [WalletTransferPolicy],
+        [Result_1],
         [],
       ),
   });
@@ -438,6 +521,7 @@ export const init = ({ IDL }) => {
     'token_ledger' : IDL.Opt(IDL.Principal),
     'token_logo' : IDL.Opt(IDL.Text),
     'token_name' : IDL.Opt(IDL.Text),
+    'clear_governance_canister' : IDL.Opt(IDL.Bool),
   });
   const InitArgs = IDL.Record({
     'resource_limits' : IDL.Opt(ResourceLimits),

@@ -1,10 +1,13 @@
-use alloy_primitives::{B256, Bytes, U64, U256, b256, hex::FromHex};
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::Value;
+use alloy_primitives::{B256, Bytes, U64, U256, b256, hex::FromHex, keccak256};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 use crate::outcall::{
-    Agreement, BLOCK_RESPONSE, HttpOutcall, LARGE_RESPONSE, RpcCall, SMALL_RESPONSE, as_is, higher,
-    json_rpc_call, json_rpc_call_with_fallback, lower, same, two_provider_verdict,
+    Agreement, BLOCK_RESPONSE, HttpOutcall, LARGE_RESPONSE, OutcallOptions, RpcCall,
+    SMALL_RESPONSE, as_is, higher, json_rpc_batch_one, json_rpc_batch_two, json_rpc_call,
+    json_rpc_call_with_fallback, json_rpc_call_with_options, lower, same, transform_mode,
+    two_provider_verdict,
 };
 
 pub use alloy_primitives::{Address, TxHash};
@@ -14,8 +17,23 @@ pub use alloy_primitives::{Address, TxHash};
 pub const TRANSFER_EVENT: B256 =
     b256!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
 
-/// One event of a receipt, the fields a `Transfer` is recognised by.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+/// `keccak256("BridgeDeposit(address,address,address,uint256,string,string)")`,
+/// emitted by `OneBridgeRouter.deposit`.
+pub static BRIDGE_DEPOSIT_EVENT: LazyLock<B256> =
+    LazyLock::new(|| keccak256(b"BridgeDeposit(address,address,address,uint256,string,string)"));
+
+/// 4-byte selector for `OneBridgeRouter.batchTransfer(address,address[],uint256[])`.
+pub static BATCH_TRANSFER_SELECTOR: LazyLock<[u8; 4]> = LazyLock::new(|| {
+    let hash = keccak256(b"batchTransfer(address,address[],uint256[])");
+    [hash[0], hash[1], hash[2], hash[3]]
+});
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// One event of a receipt, the fields a `Transfer` or `BridgeDeposit` is recognised by.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EvmLog {
     pub address: Address,
@@ -23,6 +41,19 @@ pub struct EvmLog {
     pub topics: Vec<B256>,
     #[serde(default)]
     pub data: Bytes,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub removed: bool,
+}
+
+/// Decoded `OneBridgeRouter.BridgeDeposit` log entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvmDepositEvent {
+    pub token: Address,
+    pub sender: Address,
+    pub bridge: Address,
+    pub amount: U256,
+    pub to_chain: String,
+    pub recipient: String,
 }
 
 /// The receipt fields finalization needs: the transaction identity, its
@@ -30,7 +61,7 @@ pub struct EvmLog {
 ///
 /// The quantity fields are [`U64`], whose deserializer accepts both `"0x1"`
 /// and a bare JSON number — providers disagree on which they send.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EvmReceipt {
     pub transaction_hash: TxHash,
@@ -44,6 +75,11 @@ pub struct EvmReceipt {
 }
 
 impl EvmReceipt {
+    pub fn canonical(mut self) -> Self {
+        self.logs.retain(|log| !log.removed);
+        self
+    }
+
     pub fn block_number(&self) -> Option<u64> {
         self.block_number.map(|value| value.to::<u64>())
     }
@@ -59,21 +95,101 @@ impl EvmReceipt {
         self.logs
             .iter()
             .filter(|log| {
-                log.address == *token
-                    && log.topics.len() >= 3
+                !log.removed
+                    && log.address == *token
+                    && log.topics.len() == 3
                     && log.topics[0] == TRANSFER_EVENT
-                    && topic_address(&log.topics[1]) == *from
-                    && topic_address(&log.topics[2]) == *to
+                    && topic_address(&log.topics[1]) == Some(*from)
+                    && topic_address(&log.topics[2]) == Some(*to)
                     && log.data.len() == 32
             })
             .fold(U256::ZERO, |sum, log| {
                 sum.saturating_add(U256::from_be_slice(&log.data))
             })
     }
+
+    /// Extracts canonical `OneBridgeRouter.BridgeDeposit` events matching
+    /// `(router, token, bridge)`.
+    pub fn bridge_deposits(
+        &self,
+        router: &Address,
+        token: &Address,
+        bridge: &Address,
+    ) -> Result<Vec<EvmDepositEvent>, String> {
+        let mut out = Vec::new();
+        for log in &self.logs {
+            if log.removed || log.address != *router {
+                continue;
+            }
+            if log.topics.len() != 4 || log.topics[0] != *BRIDGE_DEPOSIT_EVENT {
+                continue;
+            }
+            let (Some(log_token), Some(sender), Some(log_bridge)) = (
+                topic_address(&log.topics[1]),
+                topic_address(&log.topics[2]),
+                topic_address(&log.topics[3]),
+            ) else {
+                continue;
+            };
+            if log_token != *token || log_bridge != *bridge {
+                continue;
+            }
+            let (amount, to_chain, recipient) = decode_bridge_deposit_data(&log.data)?;
+            out.push(EvmDepositEvent {
+                token: log_token,
+                sender,
+                bridge: log_bridge,
+                amount,
+                to_chain,
+                recipient,
+            });
+        }
+        Ok(out)
+    }
 }
 
-fn topic_address(topic: &B256) -> Address {
-    Address::from_slice(&topic[12..])
+fn topic_address(topic: &B256) -> Option<Address> {
+    if topic[..12] != [0u8; 12] {
+        return None;
+    }
+    Some(Address::from_slice(&topic[12..]))
+}
+
+fn abi_read_usize(data: &[u8], offset: usize) -> Result<usize, String> {
+    let end = offset
+        .checked_add(32)
+        .filter(|e| *e <= data.len())
+        .ok_or_else(|| "ABI word out of bounds".to_string())?;
+    let value = U256::from_be_slice(&data[offset..end]);
+    usize::try_from(value).map_err(|_| "ABI offset overflow".to_string())
+}
+
+fn abi_read_string(data: &[u8], offset: usize, max_len: usize) -> Result<String, String> {
+    let len = abi_read_usize(data, offset)?;
+    if len > max_len {
+        return Err("ABI string exceeds maximum length".into());
+    }
+    let start = offset
+        .checked_add(32)
+        .ok_or_else(|| "ABI string offset overflow".to_string())?;
+    let end = start
+        .checked_add(len)
+        .filter(|e| *e <= data.len())
+        .ok_or_else(|| "ABI string out of bounds".to_string())?;
+    String::from_utf8(data[start..end].to_vec()).map_err(|_| "ABI string is not UTF-8".to_string())
+}
+
+/// Decodes ABI-encoded `(uint256 amount, string toChain, string recipient)`.
+fn decode_bridge_deposit_data(data: &[u8]) -> Result<(U256, String, String), String> {
+    if data.len() < 96 {
+        return Err("BridgeDeposit log data too short".into());
+    }
+    let amount = U256::from_be_slice(&data[0..32]);
+    let chain_off = abi_read_usize(data, 32)?;
+    let recipient_off = abi_read_usize(data, 64)?;
+    let to_chain = abi_read_string(data, chain_off, 16)?;
+    let recipient = abi_read_string(data, recipient_off, 128)?;
+    Ok((amount, to_chain, recipient))
 }
 
 /// Two providers agree on a receipt only when they return the same one. One
@@ -87,7 +203,23 @@ pub fn same_or_absent(
     Ok(if a == b { a } else { None })
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+fn prefer_same_receipt(
+    a: &Option<EvmReceipt>,
+    b: &Option<EvmReceipt>,
+) -> Option<Option<EvmReceipt>> {
+    (a == b).then(|| a.clone())
+}
+
+/// Batched pre-signing reads for an EVM transaction (`1` HTTP POST per provider).
+#[derive(Clone, Debug)]
+pub struct EvmPreflight {
+    pub nonce: u64,
+    pub gas_quote: Option<(u128, u128)>,
+    pub balance: Option<U256>,
+    pub token_balance: Option<U256>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct BlockHeader {
     number: U64,
     #[serde(default)]
@@ -187,6 +319,7 @@ impl<H: HttpOutcall> EvmClient<H> {
 
     /// The native balance of `address` in wei, the lower of two providers'
     /// views.
+    #[cfg(test)]
     pub async fn get_balance(&self, address: &Address) -> Result<U256, String> {
         self.call(
             "eth_getBalance",
@@ -207,27 +340,302 @@ impl<H: HttpOutcall> EvmClient<H> {
             "eth_getTransactionReceipt",
             &[tx_hash.to_string().into()],
             LARGE_RESPONSE,
-            as_is,
-            Agreement::Two(same_or_absent),
+            |r: Option<EvmReceipt>| Ok(r.map(EvmReceipt::canonical)),
+            Agreement::TwoPrefer {
+                prefer: prefer_same_receipt,
+                fallback: same_or_absent,
+            },
         )
         .await
+    }
+
+    /// Replicated receipt fetch achieving full subnet consensus before
+    /// crediting high-value or final deposits.
+    pub async fn get_transaction_receipt_replicated(
+        &self,
+        tx_hash: &TxHash,
+    ) -> Result<Option<EvmReceipt>, String> {
+        let options = OutcallOptions::replicated(vec![transform_mode::EVM_RECEIPT]);
+        json_rpc_call_with_options(
+            &self.outcall,
+            &self.providers,
+            RpcCall {
+                method: "eth_getTransactionReceipt",
+                params: &[tx_hash.to_string().into()],
+                max_response_bytes: LARGE_RESPONSE,
+            },
+            None,
+            |r: Option<EvmReceipt>| Ok(r.map(EvmReceipt::canonical)),
+            Agreement::TwoPrefer {
+                prefer: prefer_same_receipt,
+                fallback: same_or_absent,
+            },
+            &options,
+        )
+        .await
+    }
+
+    /// Fetches multiple transaction receipts in a single JSON-RPC batch POST
+    /// per provider (2 HTTPS outcalls total instead of 2N).
+    pub async fn batch_get_receipts(
+        &self,
+        tx_hashes: &[TxHash],
+    ) -> Result<Vec<Option<EvmReceipt>>, String> {
+        if tx_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if tx_hashes.len() == 1 {
+            return Ok(vec![self.get_transaction_receipt(&tx_hashes[0]).await?]);
+        }
+        let param_vecs: Vec<[Value; 1]> =
+            tx_hashes.iter().map(|h| [h.to_string().into()]).collect();
+        let calls: Vec<RpcCall<'_>> = param_vecs
+            .iter()
+            .map(|params| RpcCall {
+                method: "eth_getTransactionReceipt",
+                params: params.as_slice(),
+                max_response_bytes: LARGE_RESPONSE,
+            })
+            .collect();
+        let batches = json_rpc_batch_two(&self.outcall, &self.providers, &calls).await?;
+        let mut out = Vec::with_capacity(tx_hashes.len());
+        for i in 0..tx_hashes.len() {
+            let decode = |res: &Result<Value, String>| -> Result<Option<EvmReceipt>, String> {
+                let val = res.as_ref().map_err(Clone::clone)?;
+                serde_json::from_value::<Option<EvmReceipt>>(val.clone())
+                    .map(|r| r.map(EvmReceipt::canonical))
+                    .map_err(|e| format!("undecodable receipt: {e}"))
+            };
+            let a = decode(&batches[0][i])?;
+            let b = decode(&batches[1][i])?;
+            if a == b {
+                out.push(a);
+            } else if self.providers.len() > 2 {
+                // One of the first two providers lagged; let 2-of-N settle it.
+                out.push(self.get_transaction_receipt(&tx_hashes[i]).await?);
+            } else {
+                out.push(None);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batches pre-signing reads (`nonce`, optional `gasPrice` + tip, optional
+    /// native + ERC-20 balances) into 1 HTTP POST per provider (2 outcalls
+    /// instead of 6–10).
+    pub async fn batch_preflight(
+        &self,
+        from: &Address,
+        token_contract: Option<&Address>,
+        verify_funds: bool,
+        fetch_gas: bool,
+    ) -> Result<EvmPreflight, String> {
+        let addr_str = from.to_string();
+        let nonce_params = vec![json!(addr_str), json!("latest")];
+        let bal_params = vec![json!(addr_str), json!("latest")];
+        let tok_params = token_contract.map(|contract| {
+            vec![
+                json!({
+                    "to": contract.to_string(),
+                    "data": Bytes::from(encode_erc20_balance_of(from)).to_string(),
+                }),
+                json!("latest"),
+            ]
+        });
+        let mut calls = vec![RpcCall {
+            method: "eth_getTransactionCount",
+            params: &nonce_params,
+            max_response_bytes: SMALL_RESPONSE,
+        }];
+        let mut gas_idx = None;
+        if fetch_gas {
+            gas_idx = Some(calls.len());
+            calls.push(RpcCall {
+                method: "eth_gasPrice",
+                params: &[],
+                max_response_bytes: SMALL_RESPONSE,
+            });
+            calls.push(RpcCall {
+                method: "eth_maxPriorityFeePerGas",
+                params: &[],
+                max_response_bytes: SMALL_RESPONSE,
+            });
+        }
+        let mut bal_idx = None;
+        let mut tok_idx = None;
+        if verify_funds {
+            bal_idx = Some(calls.len());
+            calls.push(RpcCall {
+                method: "eth_getBalance",
+                params: &bal_params,
+                max_response_bytes: SMALL_RESPONSE,
+            });
+            if let Some(params) = tok_params.as_deref() {
+                tok_idx = Some(calls.len());
+                calls.push(RpcCall {
+                    method: "eth_call",
+                    params,
+                    max_response_bytes: SMALL_RESPONSE,
+                });
+            }
+        }
+        if calls.len() == 1 {
+            return Ok(EvmPreflight {
+                nonce: self.get_transaction_count(from).await?,
+                gas_quote: None,
+                balance: None,
+                token_balance: None,
+            });
+        }
+        let batches = json_rpc_batch_two(&self.outcall, &self.providers, &calls).await?;
+        let parse_str = |batch: &[Result<Value, String>], idx: usize| -> Result<String, String> {
+            let val = batch[idx].as_ref().map_err(Clone::clone)?;
+            serde_json::from_value::<String>(val.clone())
+                .map_err(|e| format!("expected hex string: {e}"))
+        };
+        let n_a = hex_to_u64(parse_str(&batches[0], 0)?)?;
+        let n_b = hex_to_u64(parse_str(&batches[1], 0)?)?;
+        let nonce = if n_a == n_b {
+            n_a
+        } else if self.providers.len() > 2 {
+            self.get_transaction_count(from).await?
+        } else {
+            return Err("the providers disagree".into());
+        };
+        let gas_quote = if let Some(idx) = gas_idx {
+            let gp_a = hex_to_u128(parse_str(&batches[0], idx)?)?;
+            let gp_b = hex_to_u128(parse_str(&batches[1], idx)?)?;
+            let tip_a = hex_to_u128(parse_str(&batches[0], idx + 1)?)?;
+            let tip_b = hex_to_u128(parse_str(&batches[1], idx + 1)?)?;
+            Some((gp_a.max(gp_b), tip_a.max(tip_b)))
+        } else {
+            None
+        };
+        let balance = if let Some(idx) = bal_idx {
+            let b_a = hex_to_u256(parse_str(&batches[0], idx)?)?;
+            let b_b = hex_to_u256(parse_str(&batches[1], idx)?)?;
+            Some(b_a.min(b_b))
+        } else {
+            None
+        };
+        let token_balance = if let Some(idx) = tok_idx {
+            let decode_tok = |s: String| -> Result<U256, String> {
+                let s = s.strip_prefix("0x").unwrap_or(&s);
+                let bytes = <Vec<u8>>::from_hex(s).map_err(|err| err.to_string())?;
+                decode_abi_uint(&bytes)
+            };
+            let t_a = decode_tok(parse_str(&batches[0], idx)?)?;
+            let t_b = decode_tok(parse_str(&batches[1], idx)?)?;
+            Some(t_a.min(t_b))
+        } else {
+            None
+        };
+        Ok(EvmPreflight {
+            nonce,
+            gas_quote,
+            balance,
+            token_balance,
+        })
+    }
+
+    /// Replicated height threshold check (`>= min_block`) using a clamping
+    /// transform so moving chain tips stay deterministic across all replicas.
+    pub async fn height_at_least_replicated(
+        &self,
+        min_block: u64,
+        finalized: bool,
+    ) -> Result<bool, String> {
+        let options = OutcallOptions::replicated(transform_mode::with_u64(
+            transform_mode::EVM_MIN_BLOCK,
+            min_block,
+        ));
+        let height = if finalized {
+            json_rpc_call_with_options(
+                &self.outcall,
+                &self.providers,
+                RpcCall {
+                    method: "eth_getHeaderByNumber",
+                    params: &["finalized".into()],
+                    max_response_bytes: LARGE_RESPONSE,
+                },
+                Some(RpcCall {
+                    method: "eth_getBlockByNumber",
+                    params: &["finalized".into(), false.into()],
+                    max_response_bytes: BLOCK_RESPONSE,
+                }),
+                |header: Option<BlockHeader>| {
+                    header
+                        .map(|h| h.number.to::<u64>())
+                        .ok_or_else(|| "the chain has no finalized block".to_string())
+                },
+                Agreement::Two(lower),
+                &options,
+            )
+            .await?
+        } else {
+            json_rpc_call_with_options(
+                &self.outcall,
+                &self.providers,
+                RpcCall {
+                    method: "eth_blockNumber",
+                    params: &[],
+                    max_response_bytes: SMALL_RESPONSE,
+                },
+                None,
+                hex_to_u64,
+                Agreement::Two(lower),
+                &options,
+            )
+            .await?
+        };
+        Ok(height >= min_block)
     }
 
     /// Called after the finality-height check. A receipt captured before an
     /// intervening reorg must still belong to the canonical finalized prefix.
     pub async fn receipt_is_canonical(&self, receipt: &EvmReceipt) -> Result<bool, String> {
+        self.receipt_is_canonical_with_options(receipt, &OutcallOptions::default())
+            .await
+    }
+
+    pub async fn receipt_is_canonical_replicated(
+        &self,
+        receipt: &EvmReceipt,
+    ) -> Result<bool, String> {
+        let options = OutcallOptions::replicated(vec![transform_mode::EVM_BLOCK_HEADER]);
+        self.receipt_is_canonical_with_options(receipt, &options)
+            .await
+    }
+
+    async fn receipt_is_canonical_with_options(
+        &self,
+        receipt: &EvmReceipt,
+        options: &OutcallOptions,
+    ) -> Result<bool, String> {
         let (Some(number), Some(hash)) = (receipt.block_number(), receipt.block_hash) else {
             return Err("receipt is missing its block identity".into());
         };
-        let header = self
-            .block_header(
-                format!("0x{number:x}"),
-                |header: Option<BlockHeader>| {
-                    header.ok_or_else(|| "receipt block is unavailable".to_string())
-                },
-                Agreement::Two(same),
-            )
-            .await?;
+        let tag = format!("0x{number:x}");
+        let header = json_rpc_call_with_options(
+            &self.outcall,
+            &self.providers,
+            RpcCall {
+                method: "eth_getHeaderByNumber",
+                params: &[tag.clone().into()],
+                max_response_bytes: LARGE_RESPONSE,
+            },
+            Some(RpcCall {
+                method: "eth_getBlockByNumber",
+                params: &[tag.into(), false.into()],
+                max_response_bytes: BLOCK_RESPONSE,
+            }),
+            |header: Option<BlockHeader>| {
+                header.ok_or_else(|| "receipt block is unavailable".to_string())
+            },
+            Agreement::Two(same),
+            options,
+        )
+        .await?;
         Ok(header.number.to::<u64>() == number && header.hash == Some(hash))
     }
 
@@ -235,7 +643,7 @@ impl<H: HttpOutcall> EvmClient<H> {
     /// Prefer headers so even very busy blocks fit in a small response. Older
     /// providers can fall back to a bounded full block, without weakening either
     /// the identity quorum or the number/hash checks performed by the caller.
-    async fn block_header<T>(
+    async fn block_header<T: Clone>(
         &self,
         tag: String,
         interpret: impl Fn(Option<BlockHeader>) -> Result<T, String>,
@@ -294,6 +702,22 @@ impl<H: HttpOutcall> EvmClient<H> {
         nonce: u64,
         tx_hash: &TxHash,
     ) -> Result<bool, String> {
+        self.replaced_with_replication(sender, nonce, tx_hash, false)
+            .await
+    }
+
+    /// Verifies that `sender`'s finalized nonce moved past `nonce` while
+    /// `tx_hash` has no receipt. In non-replicated mode batches nonce + receipt
+    /// into one HTTP request per provider (reducing cross-backend skew and
+    /// halving outcalls); in replicated mode applies clamping transforms so all
+    /// subnet replicas reach consensus before a payout is re-signed.
+    pub async fn replaced_with_replication(
+        &self,
+        sender: &Address,
+        nonce: u64,
+        tx_hash: &TxHash,
+        replicated: bool,
+    ) -> Result<bool, String> {
         two_provider_verdict(&self.providers, "replacement check", |one| async move {
             let tag = if self.max_confirmations == 0 {
                 "finalized".to_string()
@@ -312,7 +736,41 @@ impl<H: HttpOutcall> EvmClient<H> {
                 .await?;
                 format!("0x{:x}", tip.saturating_sub(self.max_confirmations))
             };
-            let current: u64 = json_rpc_call(
+            if !replicated {
+                let p_nonce = [sender.to_string().into(), tag.clone().into()];
+                let p_receipt = [tx_hash.to_string().into()];
+                let calls = [
+                    RpcCall {
+                        method: "eth_getTransactionCount",
+                        params: &p_nonce,
+                        max_response_bytes: SMALL_RESPONSE,
+                    },
+                    RpcCall {
+                        method: "eth_getTransactionReceipt",
+                        params: &p_receipt,
+                        max_response_bytes: LARGE_RESPONSE,
+                    },
+                ];
+                let replies = json_rpc_batch_one(&self.outcall, &one[0], &calls).await?;
+                let cur_hex: String =
+                    serde_json::from_value(replies[0].clone()?).map_err(|e| e.to_string())?;
+                let current = hex_to_u64(cur_hex)?;
+                if current <= nonce {
+                    return Ok(false);
+                }
+                let receipt: Option<EvmReceipt> =
+                    serde_json::from_value(replies[1].clone()?).map_err(|e| e.to_string())?;
+                return Ok(receipt.is_none());
+            }
+            let nonce_opts = if replicated {
+                OutcallOptions::replicated(transform_mode::with_u64(
+                    transform_mode::EVM_MIN_NONCE,
+                    nonce,
+                ))
+            } else {
+                OutcallOptions::default()
+            };
+            let current: u64 = json_rpc_call_with_options(
                 &self.outcall,
                 one,
                 RpcCall {
@@ -320,14 +778,21 @@ impl<H: HttpOutcall> EvmClient<H> {
                     params: &[sender.to_string().into(), tag.into()],
                     max_response_bytes: SMALL_RESPONSE,
                 },
+                None,
                 hex_to_u64,
                 Agreement::First,
+                &nonce_opts,
             )
             .await?;
             if current <= nonce {
                 return Ok(false);
             }
-            let receipt: Option<EvmReceipt> = json_rpc_call(
+            let receipt_opts = if replicated {
+                OutcallOptions::replicated(vec![transform_mode::EVM_RECEIPT])
+            } else {
+                OutcallOptions::default()
+            };
+            let receipt: Option<EvmReceipt> = json_rpc_call_with_options(
                 &self.outcall,
                 one,
                 RpcCall {
@@ -335,8 +800,10 @@ impl<H: HttpOutcall> EvmClient<H> {
                     params: &[tx_hash.to_string().into()],
                     max_response_bytes: LARGE_RESPONSE,
                 },
+                None,
                 as_is,
                 Agreement::First,
+                &receipt_opts,
             )
             .await?;
             Ok(receipt.is_none())
@@ -344,7 +811,7 @@ impl<H: HttpOutcall> EvmClient<H> {
         .await
     }
 
-    async fn eth_call<T>(
+    async fn eth_call<T: Clone>(
         &self,
         contract: &Address,
         call_data: Vec<u8>,
@@ -382,22 +849,7 @@ impl<H: HttpOutcall> EvmClient<H> {
         .await
     }
 
-    /// The token balance of `owner`, the lower of two providers' views.
-    pub async fn erc20_balance_of(
-        &self,
-        contract: &Address,
-        owner: &Address,
-    ) -> Result<U256, String> {
-        self.eth_call(
-            contract,
-            encode_erc20_balance_of(owner),
-            |bytes| decode_abi_uint(&bytes),
-            Agreement::Two(lower),
-        )
-        .await
-    }
-
-    async fn call<R: DeserializeOwned, T>(
+    async fn call<R: DeserializeOwned, T: Clone>(
         &self,
         method: &str,
         params: &[Value],
@@ -421,6 +873,7 @@ impl<H: HttpOutcall> EvmClient<H> {
 }
 
 const TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb]; // keccak256("transfer(address,uint256)")[:4]
+const APPROVE_SELECTOR: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3]; // keccak256("approve(address,uint256)")[:4]
 const BALANCE_OF_SELECTOR: [u8; 4] = [0x70, 0xa0, 0x82, 0x31]; // keccak256("balanceOf(address)")[:4]
 const DECIMALS_SELECTOR: [u8; 4] = [0x31, 0x3c, 0xe5, 0x67]; // keccak256("decimals()")[:4]
 
@@ -430,6 +883,45 @@ pub fn encode_erc20_transfer(to: &Address, value: u128) -> Vec<u8> {
     call_data.extend_from_slice(&padded_address(to));
     call_data.extend_from_slice(&U256::from(value).to_be_bytes::<32>());
     call_data
+}
+
+pub fn encode_erc20_approve(spender: &Address, value: u128) -> Vec<u8> {
+    let mut call_data = Vec::with_capacity(4 + 32 + 32);
+    call_data.extend_from_slice(&APPROVE_SELECTOR);
+    call_data.extend_from_slice(&padded_address(spender));
+    call_data.extend_from_slice(&U256::from(value).to_be_bytes::<32>());
+    call_data
+}
+
+/// ABI-encodes `OneBridgeRouter.batchTransfer(address token, address[] recipients, uint256[] amounts)`.
+pub fn encode_batch_transfer(
+    token: &Address,
+    recipients: &[Address],
+    amounts: &[u128],
+) -> Result<Vec<u8>, String> {
+    if recipients.is_empty() || recipients.len() != amounts.len() {
+        return Err("batchTransfer requires nonempty equal-length slices".into());
+    }
+    let n = recipients.len();
+    let recipients_offset = 96u64;
+    let amounts_offset = 96u64
+        .checked_add(32)
+        .and_then(|v| v.checked_add((n as u64).checked_mul(32)?))
+        .ok_or_else(|| "batchTransfer offset overflow".to_string())?;
+    let mut out = Vec::with_capacity(4 + 32 * (5 + 2 * n));
+    out.extend_from_slice(&*BATCH_TRANSFER_SELECTOR);
+    out.extend_from_slice(&padded_address(token));
+    out.extend_from_slice(&U256::from(recipients_offset).to_be_bytes::<32>());
+    out.extend_from_slice(&U256::from(amounts_offset).to_be_bytes::<32>());
+    out.extend_from_slice(&U256::from(n).to_be_bytes::<32>());
+    for addr in recipients {
+        out.extend_from_slice(&padded_address(addr));
+    }
+    out.extend_from_slice(&U256::from(n).to_be_bytes::<32>());
+    for amount in amounts {
+        out.extend_from_slice(&U256::from(*amount).to_be_bytes::<32>());
+    }
+    Ok(out)
 }
 
 fn encode_erc20_balance_of(owner: &Address) -> Vec<u8> {
@@ -840,73 +1332,162 @@ mod tests {
 
     #[test]
     fn a_replacement_verdict_needs_two_providers_each_seeing_nonce_and_receipt() {
+        crate::outcall::clear_method_cache();
         let sender = Address::from([1; 20]);
         let tx_hash = TxHash::from([2; 32]);
+        let batch_reply = |nonce_hex: &str, receipt: Value| {
+            success_response(json!([
+                {"jsonrpc": "2.0", "id": 1, "result": nonce_hex},
+                {"jsonrpc": "2.0", "id": 2, "result": receipt}
+            ]))
+        };
 
-        // both providers: nonce moved past 4, no receipt
+        // both providers (batched: 1 POST per provider = 2 outcalls instead of 4!)
         let mock = MockHttpOutcall::new(vec![
-            result("0x5".into()),
-            result(Value::Null),
-            result("0x5".into()),
-            result(Value::Null),
+            batch_reply("0x5", Value::Null),
+            batch_reply("0x5", Value::Null),
         ]);
         assert_eq!(
             futures::executor::block_on(client(&mock, 2).replaced(&sender, 4, &tx_hash)),
             Ok(true)
         );
-        assert_eq!(
-            mock.urls(),
-            vec![
-                "https://rpc0",
-                "https://rpc0",
-                "https://rpc1",
-                "https://rpc1"
-            ]
-        );
-        assert_eq!(
-            mock.methods(),
-            vec![
-                "eth_getTransactionCount",
-                "eth_getTransactionReceipt",
-                "eth_getTransactionCount",
-                "eth_getTransactionReceipt"
-            ]
-        );
+        assert_eq!(mock.urls(), vec!["https://rpc0", "https://rpc1"]);
 
         // the second provider lags: its nonce has not moved, so no verdict
         let mock = MockHttpOutcall::new(vec![
-            result("0x5".into()),
-            result(Value::Null),
-            result("0x4".into()),
+            batch_reply("0x5", Value::Null),
+            batch_reply("0x4", Value::Null),
         ]);
         assert_eq!(
             futures::executor::block_on(client(&mock, 2).replaced(&sender, 4, &tx_hash)),
             Ok(false)
         );
-        assert_eq!(mock.urls().len(), 3);
+        assert_eq!(mock.urls().len(), 2);
 
-        // a provider that has the receipt: the nonce was spent by this very
-        // transaction, whatever another provider says
+        // a provider that has the receipt: short-circuits after 1 call
         let mock = MockHttpOutcall::new(vec![
-            result("0x5".into()),
-            result(receipt_json("0x1")),
-            result("0x5".into()),
-            result(Value::Null),
+            batch_reply("0x5", receipt_json("0x1")),
+            batch_reply("0x5", Value::Null),
         ]);
         assert_eq!(
             futures::executor::block_on(client(&mock, 2).replaced(&sender, 4, &tx_hash)),
             Ok(false)
         );
+        assert_eq!(mock.urls().len(), 1);
 
         // one provider down: one verdict is not enough
-        let mock = MockHttpOutcall::new(vec![
-            Err("down".into()),
-            result("0x5".into()),
-            result(Value::Null),
-        ]);
+        let mock = MockHttpOutcall::new(vec![Err("down".into()), batch_reply("0x5", Value::Null)]);
         assert!(
             futures::executor::block_on(client(&mock, 2).replaced(&sender, 4, &tx_hash)).is_err()
         );
+    }
+
+    #[test]
+    fn strict_transfer_log_rejects_removed_extra_topics_and_nonzero_padding() {
+        let token = Address::from([0x11; 20]);
+        let from = Address::from([0x22; 20]);
+        let to = Address::from([0x33; 20]);
+        let mut dirty_from = [0u8; 32];
+        dirty_from[0] = 1; // non-zero upper padding
+        dirty_from[12..].copy_from_slice(from.as_slice());
+        let good_from = padded_address(&from);
+        let good_to = padded_address(&to);
+        let amount = U256::from(500u64).to_be_bytes::<32>();
+        let receipt = EvmReceipt {
+            transaction_hash: TxHash::ZERO,
+            block_hash: Some(B256::ZERO),
+            block_number: Some(U64::from(1)),
+            status: U64::from(1),
+            logs: vec![
+                // removed log ignored
+                EvmLog {
+                    address: token,
+                    topics: vec![TRANSFER_EVENT, B256::from(good_from), B256::from(good_to)],
+                    data: Bytes::from(amount.to_vec()),
+                    removed: true,
+                },
+                // extra 4th topic ignored
+                EvmLog {
+                    address: token,
+                    topics: vec![
+                        TRANSFER_EVENT,
+                        B256::from(good_from),
+                        B256::from(good_to),
+                        B256::ZERO,
+                    ],
+                    data: Bytes::from(amount.to_vec()),
+                    removed: false,
+                },
+                // non-zero padded upper 12 bytes ignored
+                EvmLog {
+                    address: token,
+                    topics: vec![TRANSFER_EVENT, B256::from(dirty_from), B256::from(good_to)],
+                    data: Bytes::from(amount.to_vec()),
+                    removed: false,
+                },
+            ],
+        };
+        assert_eq!(receipt.transferred(&token, &from, &to), U256::ZERO);
+    }
+
+    #[test]
+    fn router_batch_transfer_and_bridge_deposit_abi_round_trip() {
+        let token = Address::from([0xaa; 20]);
+        let r1 = Address::from([0xbb; 20]);
+        let r2 = Address::from([0xcc; 20]);
+        let encoded = encode_batch_transfer(&token, &[r1, r2], &[100, 250]).unwrap();
+        assert_eq!(&encoded[..4], &*BATCH_TRANSFER_SELECTOR);
+        assert_eq!(&encoded[16..36], token.as_slice());
+        // recipients offset = 96, amounts offset = 96 + 32 + 64 = 192
+        assert_eq!(U256::from_be_slice(&encoded[36..68]), U256::from(96));
+        assert_eq!(U256::from_be_slice(&encoded[68..100]), U256::from(192));
+        assert_eq!(U256::from_be_slice(&encoded[100..132]), U256::from(2));
+        assert_eq!(&encoded[144..164], r1.as_slice());
+        assert_eq!(&encoded[176..196], r2.as_slice());
+        assert_eq!(U256::from_be_slice(&encoded[196..228]), U256::from(2));
+        assert_eq!(U256::from_be_slice(&encoded[228..260]), U256::from(100));
+        assert_eq!(U256::from_be_slice(&encoded[260..292]), U256::from(250));
+
+        // Build canonical BridgeDeposit(uint256,string,string) log data.
+        let router = Address::from([0xdd; 20]);
+        let sender = Address::from([0xee; 20]);
+        let bridge = Address::from([0xff; 20]);
+        let mut data = Vec::new();
+        data.extend_from_slice(&U256::from(12345u64).to_be_bytes::<32>());
+        data.extend_from_slice(&U256::from(96u64).to_be_bytes::<32>()); // toChain offset
+        data.extend_from_slice(&U256::from(160u64).to_be_bytes::<32>()); // recipient offset
+        data.extend_from_slice(&U256::from(3u64).to_be_bytes::<32>());
+        let mut w = [0u8; 32];
+        w[..3].copy_from_slice(b"ICP");
+        data.extend_from_slice(&w);
+        let recip = b"2vxsx-fae";
+        data.extend_from_slice(&U256::from(recip.len()).to_be_bytes::<32>());
+        let mut w2 = [0u8; 32];
+        w2[..recip.len()].copy_from_slice(recip);
+        data.extend_from_slice(&w2);
+
+        let receipt = EvmReceipt {
+            transaction_hash: TxHash::ZERO,
+            block_hash: Some(B256::ZERO),
+            block_number: Some(U64::from(10)),
+            status: U64::from(1),
+            logs: vec![EvmLog {
+                address: router,
+                topics: vec![
+                    *BRIDGE_DEPOSIT_EVENT,
+                    B256::from(padded_address(&token)),
+                    B256::from(padded_address(&sender)),
+                    B256::from(padded_address(&bridge)),
+                ],
+                data: Bytes::from(data),
+                removed: false,
+            }],
+        };
+        let events = receipt.bridge_deposits(&router, &token, &bridge).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].amount, U256::from(12345));
+        assert_eq!(events[0].to_chain, "ICP");
+        assert_eq!(events[0].recipient, "2vxsx-fae");
     }
 
     #[test]

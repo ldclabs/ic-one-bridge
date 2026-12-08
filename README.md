@@ -29,28 +29,48 @@ decimals and converts it to the destination chain's decimals.
 | `"BNB"`, other EVM chains | signs an ERC-20 transfer from the caller's derived EVM address into the bridge's own address, so the caller must fund that address first (with the token, and with enough native gas) |
 | `"SOL"` | the same, as an SPL transfer from the caller's derived Solana address |
 
-**Bridging out.** The task goes on a pending queue and a finalization round waits for the incoming
+**Bridging out.** The task goes on a pending queue and a finalization round (up to 24 tasks and 4
+due recoveries per round, scheduled with fair per-chain round-robin) waits for the incoming
 transaction to reach finality, then pays out `amount - token_bridge_fee` on the destination chain:
 to `to` when given, otherwise to the caller's own principal or derived address. Payouts are
-deduplicated so a retry cannot pay twice. Polling is paced by finality — every 3s for the first
-minute, then backing off to 15s, 60s and 5min while nothing advances. EVM payouts from the bridge
-address are signed one at a time per chain, but each holds the next nonce only until it is mined,
-so the next payout does not wait for the previous one to finalize.
+deduplicated so a retry cannot pay twice. Polling is paced per chain — e.g. ~60s for Ethereum
+`finalized`, ~10s initial wait on Solana, and remaining-blocks estimate for confirmation-depth
+chains — with mined EVM receipts cached until confirmation. EVM payouts pipeline local nonces up
+to a configurable `nonce_window` (default 4, capped at `on_chain.max(max_live + 1)`), and Solana
+payouts pack up to `batch_payout_max` (default 8) instructions into one threshold-signed
+transaction (falling back to single payouts on error/expiry). When an immutable
+`OneBridgeRouter` contract is configured via `admin_set_evm_router` and approved once via
+`admin_approve_evm_router`, EVM payouts with distinct recipients also batch through
+`batchTransfer` while emitting standard ERC-20 `Transfer(bridge, to, amount)` logs.
 
-**What a round trusts.** HTTPS outcalls deliberately use non-replicated mode to control cost.
-Controllers configure independent official providers, and financial evidence needs two independent
-provider identities and agreeing or conservative results. This also trusts the IC replicas serving
-those outcalls; two provider URLs do not authenticate a response against a malicious replica.
-A Solana blockhash candidate is checked by two providers, and expiry uses that actual hash and its
-finalized context, never just a provider's advertised last-valid height. EVM receipts carry their
-block hash, are checked against the canonical chain, and must prove the expected token transfer.
+**Direct deposits (`claim_deposit`).** Users can also send tokens directly from their own wallet
+without a canister deposit signature, binding the destination on chain so claims are front-run
+proof: on Solana via an SPL transfer to the bridge ATA with `Memo("1bridge:<to_chain>:<recipient>")`
+(or `Memo("1bridge:<icp_principal>")`), and on EVM via `OneBridgeRouter.deposit(...)`. Anyone can
+then submit `claim_deposit` once finalized; the canister verifies the finalized transfer with
+independent providers and records the source transaction tombstone before enqueueing payout.
+
+**What a round trusts.** Routine polling uses single-replica HTTPS outcalls (with JSON-RPC batching,
+automatic single-call fallback, pay-as-you-go pricing v2 estimates with automatic v1 retry, and
+lightweight provider health cooldowns) to minimize cycle cost. By default (`SecurityConfig`), final
+deposit confirmations (`replicated_deposit_threshold = opt 0`) and dead-payout `replaced`/`expired`
+verdicts (`replicate_dead_payout_check = true`) re-verify using full subnet consensus
+(`is_replicated = true`) with deterministic response transforms that strip headers, canonicalize
+receipts/headers, and clamp moving heights/slots. Controllers configure independent official
+providers, and financial evidence needs a 2-of-N agreeing pair (continuing to the 3rd+ provider if
+the first two disagree or lag).
+A Solana blockhash candidate is independently validated by a second provider (cached for 15s), and
+expiry checks that `context.slot` is monotonic and finalized, never trusting an advertised
+last-valid height. EVM receipts carry their block hash, are checked against the canonical chain,
+and must prove the exact non-removed 3-topic ERC-20 `Transfer` log.
 Canonical and finalized block reads prefer `eth_getHeaderByNumber`, keeping response size
 independent of the transaction list. A provider that explicitly reports this method unsupported
 can fall back to `eth_getBlockByNumber` with a 2,000,000-byte response budget. Use independent
 providers supporting the compact header method for chains whose full blocks can exceed that limit;
 an oversized or disagreeing response never bypasses confirmation checks.
-Unsupported compact-header methods are cached per provider for one hour (and cleared when RPC
-configuration changes), so compatibility reads do not repeatedly pay for a known unsupported call.
+Unsupported compact-header and JSON-RPC batch methods are cached per provider for 24 hours (and
+cleared when RPC configuration changes), so compatibility reads do not repeatedly pay for a known
+unsupported call.
 JSON-RPC replies must identify the request and contain exactly one result or error; an explicit null
 receipt remains valid, while a missing result is a provider failure.
 
@@ -92,11 +112,26 @@ after 5 seconds with backoff capped at 5 minutes; explicit ledger/mint metadata 
 configuration correction. Within a finalization round, Solana status batches only delay the tasks
 that need them, and ICP payouts leave the ledger fee unset instead of reading it.
 
-Public signing/RPC work is subsidized within configurable quotas: 12 requests per user and 120
-requests globally per IC clock hour by default, with a 2T-cycle reserve plus 100B cycles of headroom
-for each active subsidized request. Governance can change the quotas and base reserve through
-`admin_set_resource_limits`. EVM fees also have per-chain transaction/hour caps through
-`admin_set_evm_fee_limits`; two provider quotes are reconciled upward before those caps are applied.
+Public requests are gated by sliding-window hourly quotas split across three isolated lanes, and
+charged **only after** argument, authorization, and tombstone validation succeed:
+- **Paid ICP-origin bridges** (`from = "ICP"`): `10×` `ResourceLimits` (120/user/h, 1,200/h default)
+  and require only `min_cycles_reserve`.
+- **Subsidized external calls** (`bridge` from EVM/SOL, `claim_deposit`, `resume_operation`,
+  `recheck_task` with 60s per-task user cooldown): 12/user/h and 120/h globally by default, with a
+  2T-cycle reserve plus 100B cycles of headroom per active request.
+- **Wallet transfer helpers** (`erc20_transfer*`, `evm_transfer_tx`, `spl_transfer_tx`,
+  `sol_transfer_tx`): separate `WalletTransferPolicy` (4/user/h, 30/h globally by default, plus
+  optional cooldown, cycles fee, and token fee).
+Authorized `sub_bridges` calling `evm_sign` supply their own cycles (checked via
+`msg_cycles_available` before acceptance) and do not consume public quota.
+
+Governance can tune quotas through `admin_set_resource_limits` and
+`admin_set_wallet_transfer_policy`, per-chain EVM fee caps through `admin_set_evm_fee_limits`,
+per-chain gas/polling/nonce-window through `admin_set_chain_config`, Solana priority fees and batch
+size through `admin_set_sol_config`, router batching through `admin_set_evm_router` /
+`admin_approve_evm_router`, and hybrid replicated verification through `admin_set_security_config`.
+Transient error circuit breaking is tracked per chain (`chain_error_rounds` in `bridge_config()`),
+so an outage on one chain does not halt healthy chains.
 
 
 ## Repository layout
@@ -105,7 +140,7 @@ for each active subsidized request. Governance can change the quotas and base re
 | --- | --- |
 | [src/one_bridge_canister](./src/one_bridge_canister) | the bridge canister (Rust) |
 | [src/one_bridge_app](./src/one_bridge_app) | the web app (SvelteKit), deployed as an asset canister |
-| [evm_contracts](./evm_contracts) | the flattened ERC-20 source deployed on the EVM side |
+| [evm_contracts](./evm_contracts) | flattened ERC-20 source and immutable `OneBridgeRouter.sol` (batch payouts & direct deposits) |
 | [proposals](./proposals) | `quill` scripts for the SNS proposals that operate the canister |
 | [sns_functions.md](./sns_functions.md) | SNS generic function ids for the admin methods |
 
@@ -266,15 +301,17 @@ function ids are listed in [sns_functions.md](./sns_functions.md). The scripts u
 The generated Candid file is the authoritative interface:
 [one_bridge_canister.did](./src/one_bridge_canister/one_bridge_canister.did).
 
-- Read state and addresses: `info`, `evm_address`, `svm_address`.
-- Bridge and recover: `bridge`, `bridge_with_id`, `my_operations`, `resume_operation`
-  (`resume_deposit` is its deprecated alias), `cancel_operation`, `recheck_task`.
+- Read state and addresses: `info`, `bridge_config`, `evm_address`, `svm_address`.
+- Bridge and recover: `bridge`, `bridge_with_id`, `claim_deposit`, `my_operations`,
+  `resume_operation` (`resume_deposit` is its deprecated alias), `cancel_operation`, `recheck_task`.
 - Read history: `my_bridge_log`, `my_pending_logs`, `my_pending_logs_page`, `pending_logs`,
-  `pending_logs_page`, `my_finalized_logs`, `finalized_logs`.
+  `pending_logs_page`, `my_finalized_logs`, `finalized_logs` (raw signed bytes stripped).
 - Withdraw from a user's derived wallet: `erc20_transfer`, `erc20_transfer_tx`,
   `evm_transfer_tx`, `spl_transfer_tx`, `sol_transfer_tx`.
 - Governance configuration and recovery: the existing admin methods plus
   `admin_set_resource_limits`, `admin_set_evm_fee_limits`, `admin_set_public_providers`,
+  `admin_set_chain_config`, `admin_set_sol_config`, `admin_set_evm_router`,
+  `admin_approve_evm_router`, `admin_set_security_config`, `admin_set_wallet_transfer_policy`,
   `admin_recheck_task`, `admin_resolve_operation`, `admin_resolve_legacy_payout`,
   and their `validate_*` counterparts.
 

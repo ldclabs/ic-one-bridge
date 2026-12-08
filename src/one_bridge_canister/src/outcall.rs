@@ -2,11 +2,12 @@ use candid::Principal;
 use http::Uri;
 use ic_cdk::call::Call;
 use ic_cdk_management_canister::{
-    HttpHeader, HttpMethod, HttpRequest, HttpRequestArgs, HttpRequestResult,
+    HttpHeader, HttpMethod, HttpRequest, HttpRequestArgs, HttpRequestResult, TransformArgs,
+    TransformContext, TransformFunc,
 };
 use serde::de::DeserializeOwned;
-use serde_json::Value;
-use std::cell::RefCell;
+use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
@@ -44,19 +45,38 @@ pub const LARGE_RESPONSE: u64 = 32 * 1024;
 /// the management canister's response limit.
 pub const BLOCK_RESPONSE: u64 = 2_000_000;
 
+/// Response budget ceiling for a JSON-RPC batch call sent in a single HTTPS
+/// POST. Under pricing version 2 only actual bytes are billed.
+pub const BATCH_RESPONSE: u64 = 256 * 1024;
+
 /// How much of a provider's answer an error message quotes. Answers are up to
 /// [`LARGE_RESPONSE`] long and the message ends up in the pending queue, the
 /// archive and users' error strings.
 const ERROR_BODY_EXCERPT: usize = 200;
 
-const METHOD_CACHE_TTL_MS: u64 = 60 * 60 * 1000;
+const METHOD_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const METHOD_CACHE_LIMIT: usize = 512;
+const BATCH_CACHE_METHOD: &str = "__jsonrpc_batch__";
+const PROVIDER_COOLDOWN_BASE_MS: u64 = 5_000;
+const PROVIDER_COOLDOWN_MAX_MS: u64 = 60_000;
+const PROVIDER_HEALTH_LIMIT: usize = 256;
+
 thread_local! {
     static UNSUPPORTED_METHODS: RefCell<BTreeMap<(String, String), u64>> = const { RefCell::new(BTreeMap::new()) };
+    /// Per-provider `(consecutive_failures, cooldown_until_ms)`. Unhealthy
+    /// providers are moved behind healthy ones instead of wasting the first
+    /// outcall on every request.
+    static PROVIDER_HEALTH: RefCell<BTreeMap<String, (u32, u64)>> = const { RefCell::new(BTreeMap::new()) };
+    /// Starts optimistic with pay-as-you-go pricing v2 estimates so 2 MB
+    /// fallback calls do not lock 50B+ legacy cycles in escrow on v2 subnets.
+    /// Flips to `true` automatically if the subnet rejects with a v1 cycles
+    /// requirement.
+    static NEEDS_LEGACY_COST: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn clear_method_cache() {
     UNSUPPORTED_METHODS.with_borrow_mut(BTreeMap::clear);
+    PROVIDER_HEALTH.with_borrow_mut(BTreeMap::clear);
 }
 
 fn method_unsupported(url: &str, method: &str, now: u64) -> bool {
@@ -80,6 +100,334 @@ fn remember_unsupported(url: &str, method: &str, now: u64) {
     });
 }
 
+fn record_provider_ok(url: &str) {
+    #[cfg(not(test))]
+    PROVIDER_HEALTH.with_borrow_mut(|health| {
+        health.remove(url);
+    });
+    #[cfg(test)]
+    let _ = url;
+}
+
+fn record_provider_fail(url: &str, now: u64) {
+    #[cfg(not(test))]
+    record_provider_fail_inner(url, now);
+    #[cfg(test)]
+    let _ = (url, now);
+}
+
+fn record_provider_fail_inner(url: &str, now: u64) {
+    PROVIDER_HEALTH.with_borrow_mut(|health| {
+        if health.len() >= PROVIDER_HEALTH_LIMIT && !health.contains_key(url) {
+            health.retain(|_, (_, until)| *until > now);
+            if health.len() >= PROVIDER_HEALTH_LIMIT {
+                health.clear();
+            }
+        }
+        let entry = health.entry(url.to_string()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        let delay = PROVIDER_COOLDOWN_BASE_MS
+            .saturating_mul(1u64 << (entry.0 - 1).min(4))
+            .min(PROVIDER_COOLDOWN_MAX_MS);
+        entry.1 = now.saturating_add(delay);
+    });
+}
+
+fn order_providers(urls: Vec<String>, now: u64) -> Vec<String> {
+    PROVIDER_HEALTH.with_borrow(|health| {
+        if health.is_empty() {
+            return urls;
+        }
+        let mut healthy = Vec::with_capacity(urls.len());
+        let mut cooling: Vec<(u64, String)> = Vec::new();
+        for url in urls {
+            match health.get(&url) {
+                Some((_, until)) if *until > now => cooling.push((*until, url)),
+                _ => healthy.push(url),
+            }
+        }
+        cooling.sort_by_key(|(until, _)| *until);
+        healthy.extend(cooling.into_iter().map(|(_, url)| url));
+        healthy
+    })
+}
+
+/// Optional replication & response canonicalization settings for an HTTPS
+/// outcall. Routine polling uses single-replica mode for low cost; final
+/// deposit confirmations and dead-payout verdicts can opt into full subnet
+/// consensus (`replicated = true`) with a deterministic transform.
+#[derive(Clone, Debug, Default)]
+pub struct OutcallOptions {
+    pub replicated: bool,
+    pub transform_context: Option<Vec<u8>>,
+}
+
+impl OutcallOptions {
+    pub fn replicated(transform_context: Vec<u8>) -> Self {
+        Self {
+            replicated: true,
+            transform_context: Some(transform_context),
+        }
+    }
+}
+
+/// Tag byte selecting deterministic response normalization inside
+/// `transform_rpc_response` so replicated calls achieve subnet consensus across
+/// moving slots/blocks and non-deterministic HTTP response headers.
+pub mod transform_mode {
+    pub const STRIP_HEADERS: u8 = 0;
+    pub const JSON_SCALAR: u8 = 1;
+    pub const EVM_RECEIPT: u8 = 2;
+    pub const EVM_BLOCK_HEADER: u8 = 3;
+    pub const EVM_MIN_BLOCK: u8 = 4;
+    pub const EVM_MIN_NONCE: u8 = 5;
+    pub const SOL_STATUSES: u8 = 6;
+    pub const SOL_BOOL_MIN_SLOT: u8 = 7;
+    pub const SOL_MAX_SLOT: u8 = 8;
+    pub const SOL_PARSED_TX: u8 = 9;
+
+    pub fn with_u64(mode: u8, value: u64) -> Vec<u8> {
+        let mut ctx = Vec::with_capacity(9);
+        ctx.push(mode);
+        ctx.extend_from_slice(&value.to_le_bytes());
+        ctx
+    }
+}
+
+fn context_u64(ctx: &[u8]) -> Option<u64> {
+    ctx.get(1..9)
+        .and_then(|s| s.try_into().ok())
+        .map(u64::from_le_bytes)
+}
+
+fn parse_json_u64(val: &Value) -> Option<u64> {
+    match val {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok(),
+        _ => None,
+    }
+}
+
+/// Deterministic HTTP outcall transform registered as a hidden canister query.
+/// Strips volatile HTTP response headers and normalizes moving chain tip /
+/// slot metadata into exact threshold predicates so all subnet replicas agree.
+#[ic_cdk::query(hidden = true)]
+pub fn transform_rpc_response(args: TransformArgs) -> HttpRequestResult {
+    let mut response = args.response;
+    response.headers.clear();
+    if response.status < 200u64 || response.status >= 300u64 {
+        return response;
+    }
+    let Some(&mode) = args.context.first() else {
+        return response;
+    };
+    if mode == transform_mode::STRIP_HEADERS {
+        return response;
+    }
+    let Ok(raw) = serde_json::from_slice::<Value>(&response.body) else {
+        return response;
+    };
+    let Some(obj) = raw.as_object() else {
+        return response;
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || obj.get("id").and_then(Value::as_u64) != Some(1)
+        || obj.contains_key("error")
+    {
+        return response;
+    }
+    let Some(result) = obj.get("result") else {
+        return response;
+    };
+    let normalized = match mode {
+        transform_mode::JSON_SCALAR => Some(result.clone()),
+        transform_mode::EVM_RECEIPT => {
+            if result.is_null() {
+                Some(Value::Null)
+            } else {
+                serde_json::from_value::<crate::evm::EvmReceipt>(result.clone())
+                    .ok()
+                    .and_then(|r| serde_json::to_value(r.canonical()).ok())
+            }
+        }
+        transform_mode::EVM_BLOCK_HEADER => {
+            if result.is_null() {
+                Some(Value::Null)
+            } else {
+                let number = result.get("number").and_then(parse_json_u64);
+                let hash = result
+                    .get("hash")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_ascii_lowercase());
+                number.map(|n| json!({ "number": format!("0x{n:x}"), "hash": hash }))
+            }
+        }
+        transform_mode::EVM_MIN_BLOCK => context_u64(&args.context).and_then(|min_block| {
+            if let Some(n) = parse_json_u64(result) {
+                let clamped = if n >= min_block { min_block } else { 0 };
+                Some(json!(format!("0x{clamped:x}")))
+            } else if let Some(n) = result.get("number").and_then(parse_json_u64) {
+                let clamped = if n >= min_block { min_block } else { 0 };
+                Some(json!({ "number": format!("0x{clamped:x}"), "hash": Value::Null }))
+            } else {
+                None
+            }
+        }),
+        transform_mode::EVM_MIN_NONCE => context_u64(&args.context).and_then(|nonce| {
+            let current = parse_json_u64(result)?;
+            let clamped = if current > nonce {
+                nonce.saturating_add(1)
+            } else {
+                nonce
+            };
+            Some(json!(format!("0x{clamped:x}")))
+        }),
+        transform_mode::SOL_STATUSES => context_u64(&args.context).and_then(|min_slot| {
+            let slot = result.pointer("/context/slot").and_then(Value::as_u64)?;
+            let clamped_slot = if slot >= min_slot { min_slot } else { 0 };
+            let items = result.get("value")?.as_array()?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if item.is_null() {
+                    out.push(Value::Null);
+                } else {
+                    let cs = item
+                        .get("confirmationStatus")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let err = item.get("err").cloned().unwrap_or(Value::Null);
+                    if cs == "finalized" {
+                        let tx_slot = item.get("slot").and_then(Value::as_u64).unwrap_or(0);
+                        out.push(json!({
+                            "slot": tx_slot,
+                            "confirmations": Value::Null,
+                            "confirmationStatus": "finalized",
+                            "err": err,
+                        }));
+                    } else {
+                        out.push(json!({
+                            "slot": 0,
+                            "confirmations": Value::Null,
+                            "confirmationStatus": "processed",
+                            "err": Value::Null,
+                        }));
+                    }
+                }
+            }
+            Some(json!({ "context": { "slot": clamped_slot }, "value": out }))
+        }),
+        transform_mode::SOL_BOOL_MIN_SLOT => context_u64(&args.context).and_then(|min_slot| {
+            let slot = result.pointer("/context/slot").and_then(Value::as_u64)?;
+            let value = result.get("value").and_then(Value::as_bool)?;
+            let clamped_slot = if slot >= min_slot { min_slot } else { 0 };
+            Some(json!({ "context": { "slot": clamped_slot }, "value": value }))
+        }),
+        transform_mode::SOL_MAX_SLOT => context_u64(&args.context).and_then(|max_slot| {
+            let first_slot = result.as_u64()?;
+            let clamped = if first_slot <= max_slot {
+                max_slot
+            } else {
+                u64::MAX
+            };
+            Some(json!(clamped))
+        }),
+        transform_mode::SOL_PARSED_TX => {
+            if result.is_null() {
+                Some(Value::Null)
+            } else {
+                result.get("slot").and_then(Value::as_u64).map(|slot| {
+                    let err = result.pointer("/meta/err").cloned().unwrap_or(Value::Null);
+                    let canon_balances = |ptr: &str| -> Vec<Value> {
+                        result
+                            .pointer(ptr)
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                let mut rows: Vec<(u64, Value)> = arr
+                                    .iter()
+                                    .filter_map(|b| {
+                                        let idx = b.get("accountIndex").and_then(Value::as_u64)?;
+                                        let mint = b.get("mint").and_then(Value::as_str)?;
+                                        let owner =
+                                            b.get("owner").and_then(Value::as_str).unwrap_or("");
+                                        let amount = b
+                                            .pointer("/uiTokenAmount/amount")
+                                            .and_then(Value::as_str)?;
+                                        Some((
+                                            idx,
+                                            json!({
+                                                "accountIndex": idx,
+                                                "mint": mint,
+                                                "owner": owner,
+                                                "uiTokenAmount": { "amount": amount },
+                                            }),
+                                        ))
+                                    })
+                                    .collect();
+                                rows.sort_by_key(|(idx, _)| *idx);
+                                rows.into_iter().map(|(_, v)| v).collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let pre = canon_balances("/meta/preTokenBalances");
+                    let post = canon_balances("/meta/postTokenBalances");
+                    let account_keys: Vec<Value> = result
+                        .pointer("/transaction/message/accountKeys")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|k| {
+                                    k.as_str()
+                                        .or_else(|| k.get("pubkey").and_then(Value::as_str))
+                                        .map(|s| json!(s))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let instructions: Vec<Value> = result
+                        .pointer("/transaction/message/instructions")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|ix| {
+                                    let program_id = ix.get("programId").and_then(Value::as_str)?;
+                                    let parsed = ix.get("parsed").cloned().unwrap_or(Value::Null);
+                                    let data = ix.get("data").cloned().unwrap_or(Value::Null);
+                                    Some(json!({
+                                        "programId": program_id,
+                                        "parsed": parsed,
+                                        "data": data,
+                                    }))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    json!({
+                        "slot": slot,
+                        "meta": {
+                            "err": err,
+                            "preTokenBalances": pre,
+                            "postTokenBalances": post,
+                        },
+                        "transaction": {
+                            "message": {
+                                "accountKeys": account_keys,
+                                "instructions": instructions,
+                            }
+                        }
+                    })
+                })
+            }
+        }
+        _ => None,
+    };
+    if let Some(result) = normalized
+        && let Ok(body) = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"result":result}))
+    {
+        response.body = body;
+    }
+    response
+}
+
 /// # Trust model
 ///
 /// Non-replicated requests are an explicit cost/trust choice. Controllers must
@@ -96,20 +444,49 @@ pub struct DefaultHttpOutcall;
 
 impl HttpOutcall for DefaultHttpOutcall {
     async fn request(&self, args: &HttpRequestArgs) -> Result<HttpRequestResult, String> {
-        // `HttpRequest::send` attaches only the version 2 estimate. A subnet
-        // without pay-as-you-go pricing downgrades the call to version 1 and
-        // rejects it when that estimate is below the legacy fee, as it is for
-        // a 2 MB response budget. Both versions refund what is not charged.
+        // Attach the pay-as-you-go pricing version 2 estimate first so 2 MB
+        // fallback responses do not lock tens of billions of legacy cycles in
+        // escrow on subnets with pricing v2 enabled. If a subnet downgrades to
+        // pricing v1 and rejects for insufficient cycles, remember that once
+        // and retry with the legacy fee (surplus is refunded in both modes).
         let request = HttpRequest::from_args(args.clone());
-        let cycles = request.get_cost().max(legacy_cost(request.args()));
-        Call::unbounded_wait(Principal::management_canister(), "http_request")
-            .with_arg(request.args())
-            .with_cycles(cycles)
-            .await
-            .map_err(|err| err.to_string())?
-            .candid()
-            .map_err(|err| err.to_string())
+        let v2_cost = request.get_cost();
+        let initial_cycles = if NEEDS_LEGACY_COST.get() {
+            v2_cost.max(legacy_cost(request.args()))
+        } else {
+            v2_cost
+        };
+        let attempt = |cycles: u128| {
+            let arg = request.args();
+            async move {
+                Call::unbounded_wait(Principal::management_canister(), "http_request")
+                    .with_arg(arg)
+                    .with_cycles(cycles)
+                    .await
+                    .map_err(|err| err.to_string())?
+                    .candid()
+                    .map_err(|err| err.to_string())
+            }
+        };
+        match attempt(initial_cycles).await {
+            Err(err) if looks_like_cycles_rejection(&err) => {
+                let fallback_cycles = v2_cost.max(legacy_cost(request.args()));
+                if fallback_cycles > initial_cycles {
+                    NEEDS_LEGACY_COST.set(true);
+                    attempt(fallback_cycles).await
+                } else {
+                    Err(err)
+                }
+            }
+            other => other,
+        }
     }
+}
+
+fn looks_like_cycles_rejection(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("cycle")
+        && (lower.contains("require") || lower.contains("insufficient") || lower.contains("sent"))
 }
 
 /// The pricing version 1 fee, over the request bytes the replica counts.
@@ -145,8 +522,62 @@ pub enum Agreement<T> {
     First,
     /// Two providers have to answer, and the function turns their two answers
     /// into one — the same value, the more conservative of the two, or an
-    /// error when they cannot be reconciled.
+    /// error when they cannot be reconciled. When `reconcile` returns `Err`
+    /// (for example `same` on two disagreeing providers) and a 3rd+ provider is
+    /// configured, additional providers are queried looking for any agreeing pair.
     Two(fn(T, T) -> Result<T, String>),
+    /// Like `Two`, but prefers any pair for which `prefer(&a, &b)` yields
+    /// `Some(value)` — querying 3rd+ providers when the first two lag or
+    /// disagree — and falls back to `fallback(a, b)` once all providers have
+    /// been exhausted.
+    TwoPrefer {
+        prefer: fn(&T, &T) -> Option<T>,
+        fallback: fn(T, T) -> Result<T, String>,
+    },
+}
+
+fn try_reconcile_two<T: Clone>(
+    answers: &[T],
+    reconcile: fn(T, T) -> Result<T, String>,
+) -> Option<Result<T, String>> {
+    if answers.len() < 2 {
+        return None;
+    }
+    let mut last_err = None;
+    for i in 0..answers.len() {
+        for j in (i + 1)..answers.len() {
+            match reconcile(answers[i].clone(), answers[j].clone()) {
+                Ok(value) => return Some(Ok(value)),
+                Err(err) => last_err = Some(err),
+            }
+        }
+    }
+    last_err.map(Err)
+}
+
+fn try_prefer_pair<T>(answers: &[T], prefer: fn(&T, &T) -> Option<T>) -> Option<T> {
+    for i in 0..answers.len() {
+        for j in (i + 1)..answers.len() {
+            if let Some(value) = prefer(&answers[i], &answers[j]) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Filters `providers` to unique independent identities and puts healthy
+/// providers ahead of ones currently cooling down after failures.
+pub fn unique_ordered_providers(providers: &[String]) -> Vec<String> {
+    let mut identities = BTreeSet::new();
+    let unique: Vec<String> = providers
+        .iter()
+        .filter_map(|url| {
+            let id = provider_identity(url).ok()?;
+            identities.insert(id).then(|| url.clone())
+        })
+        .collect();
+    order_providers(unique, now_ms())
 }
 
 /// Two answers agree only when they are identical.
@@ -232,19 +663,28 @@ where
 /// provider. JSON-RPC errors also fail over: providers use them for rate limits,
 /// node lag and unsupported methods as well as transaction rejection. Broadcasts
 /// are idempotent signed transactions, so retrying the same bytes is safe.
-pub async fn json_rpc_call<H: HttpOutcall, R: DeserializeOwned, T>(
+pub async fn json_rpc_call<H: HttpOutcall, R: DeserializeOwned, T: Clone>(
     outcall: &H,
     providers: &[String],
     call: RpcCall<'_>,
     interpret: impl Fn(R) -> Result<T, String>,
     agreement: Agreement<T>,
 ) -> Result<T, String> {
-    json_rpc_call_with_fallback(outcall, providers, call, None, interpret, agreement).await
+    json_rpc_call_with_options(
+        outcall,
+        providers,
+        call,
+        None,
+        interpret,
+        agreement,
+        &OutcallOptions::default(),
+    )
+    .await
 }
 
 /// A method-unsupported response may use a semantically equivalent RPC on the
 /// same provider. The fallback is still only one vote from that identity.
-pub async fn json_rpc_call_with_fallback<H: HttpOutcall, R: DeserializeOwned, T>(
+pub async fn json_rpc_call_with_fallback<H: HttpOutcall, R: DeserializeOwned, T: Clone>(
     outcall: &H,
     providers: &[String],
     call: RpcCall<'_>,
@@ -252,9 +692,30 @@ pub async fn json_rpc_call_with_fallback<H: HttpOutcall, R: DeserializeOwned, T>
     interpret: impl Fn(R) -> Result<T, String>,
     agreement: Agreement<T>,
 ) -> Result<T, String> {
+    json_rpc_call_with_options(
+        outcall,
+        providers,
+        call,
+        fallback,
+        interpret,
+        agreement,
+        &OutcallOptions::default(),
+    )
+    .await
+}
+
+pub async fn json_rpc_call_with_options<H: HttpOutcall, R: DeserializeOwned, T: Clone>(
+    outcall: &H,
+    providers: &[String],
+    call: RpcCall<'_>,
+    fallback: Option<RpcCall<'_>>,
+    interpret: impl Fn(R) -> Result<T, String>,
+    agreement: Agreement<T>,
+    options: &OutcallOptions,
+) -> Result<T, String> {
     let needed = match agreement {
         Agreement::First => 1,
-        Agreement::Two(_) => 2,
+        Agreement::Two(_) | Agreement::TwoPrefer { .. } => 2,
     };
     if providers.len() < needed {
         return Err(format!(
@@ -262,29 +723,29 @@ pub async fn json_rpc_call_with_fallback<H: HttpOutcall, R: DeserializeOwned, T>
             providers.len()
         ));
     }
-    let mut identities = BTreeSet::new();
-    let providers: Vec<String> = providers
-        .iter()
-        .filter_map(|url| {
-            let id = provider_identity(url).ok()?;
-            identities.insert(id).then(|| url.clone())
-        })
-        .collect();
+    let providers = unique_ordered_providers(providers);
     if providers.len() < needed {
         return Err(format!("{needed} independent HTTPS providers are required"));
     }
 
-    let args = request_args(&call)?;
-    let fallback_args = fallback.as_ref().map(request_args).transpose()?;
+    let args = request_args(&call, options)?;
+    let fallback_args = fallback
+        .as_ref()
+        .map(|f| request_args(f, options))
+        .transpose()?;
 
-    let mut answers: Vec<T> = Vec::with_capacity(needed);
+    let mut answers: Vec<T> = Vec::with_capacity(providers.len());
     let mut cursor = 0;
     let mut last_error = "no provider answered".to_string();
     let mut rpc_error = None;
-    while answers.len() < needed && cursor < providers.len() {
-        let count = (needed - answers.len()).min(providers.len() - cursor);
-        // At most the missing votes are in flight: the common two-provider
-        // path pays for exactly two requests and waits for them concurrently.
+    while cursor < providers.len() {
+        let count = if answers.len() < needed {
+            (needed - answers.len()).min(providers.len() - cursor)
+        } else {
+            // We already have >= 2 replies that disagreed; query one extra
+            // independent provider at a time to seek an agreeing pair.
+            1
+        };
         let replies =
             futures::future::join_all(providers[cursor..cursor + count].iter().map(|url| {
                 let mut args = args.clone();
@@ -297,7 +758,10 @@ pub async fn json_rpc_call_with_fallback<H: HttpOutcall, R: DeserializeOwned, T>
                     {
                         let mut fallback = fallback.clone();
                         fallback.url = url.clone();
-                        return provider_reply(outcall, fallback, interpret).await;
+                        return (
+                            url.as_str(),
+                            provider_reply(outcall, fallback, interpret).await,
+                        );
                     }
                     match provider_reply(outcall, args, interpret).await {
                         Err(error) if error.method_unsupported => {
@@ -305,27 +769,52 @@ pub async fn json_rpc_call_with_fallback<H: HttpOutcall, R: DeserializeOwned, T>
                                 remember_unsupported(url, call.method, now_ms());
                                 let mut fallback = fallback.clone();
                                 fallback.url = url.clone();
-                                provider_reply(outcall, fallback, interpret).await
+                                (
+                                    url.as_str(),
+                                    provider_reply(outcall, fallback, interpret).await,
+                                )
                             } else {
-                                Err(error)
+                                (url.as_str(), Err(error))
                             }
                         }
-                        result => result,
+                        result => (url.as_str(), result),
                     }
                 }
             }))
             .await;
         cursor += count;
-        for reply in replies {
+        for (url, reply) in replies {
             match reply {
-                Ok(value) => answers.push(value),
+                Ok(value) => {
+                    record_provider_ok(url);
+                    answers.push(value);
+                }
                 Err(error) => {
+                    if !error.rpc {
+                        record_provider_fail(url, now_ms());
+                    }
                     last_error = public_error(&error.message, &providers);
                     if error.rpc && rpc_error.is_none() {
                         rpc_error = Some(last_error.clone());
                     }
                 }
             }
+        }
+        match &agreement {
+            Agreement::First if !answers.is_empty() => {
+                return Ok(answers.swap_remove(0));
+            }
+            Agreement::Two(reconcile) if answers.len() >= 2 => {
+                if let Some(Ok(value)) = try_reconcile_two(&answers, *reconcile) {
+                    return Ok(value);
+                }
+            }
+            Agreement::TwoPrefer { prefer, .. } if answers.len() >= 2 => {
+                if let Some(value) = try_prefer_pair(&answers, *prefer) {
+                    return Ok(value);
+                }
+            }
+            _ => {}
         }
     }
     if answers.len() < needed {
@@ -342,16 +831,269 @@ pub async fn json_rpc_call_with_fallback<H: HttpOutcall, R: DeserializeOwned, T>
         ));
     }
     match agreement {
-        Agreement::First => Ok(answers.pop().expect("one answer")),
-        Agreement::Two(reconcile) => {
-            let b = answers.pop().expect("two answers");
-            let a = answers.pop().expect("two answers");
-            reconcile(a, b)
+        Agreement::First => Ok(answers.swap_remove(0)),
+        Agreement::Two(reconcile) => try_reconcile_two(&answers, reconcile).expect("two answers"),
+        Agreement::TwoPrefer { prefer, fallback } => {
+            if let Some(value) = try_prefer_pair(&answers, prefer) {
+                Ok(value)
+            } else {
+                fallback(answers[0].clone(), answers[1].clone())
+            }
         }
     }
 }
 
-fn request_args(call: &RpcCall<'_>) -> Result<HttpRequestArgs, String> {
+/// Calls a single JSON-RPC method across ordered providers and returns both the
+/// decoded answer and the winning provider's identity, so callers (such as
+/// Solana blockhash validation) can seek a second vote strictly from a
+/// different independent provider.
+pub async fn json_rpc_first_with_identity<H: HttpOutcall, R: DeserializeOwned, T>(
+    outcall: &H,
+    providers: &[String],
+    call: RpcCall<'_>,
+    interpret: impl Fn(R) -> Result<T, String>,
+) -> Result<(T, String), String> {
+    let ordered = unique_ordered_providers(providers);
+    if ordered.is_empty() {
+        return Err("1 independent HTTPS provider is required".into());
+    }
+    let args = request_args(&call, &OutcallOptions::default())?;
+    let mut last_error = "no provider answered".to_string();
+    let mut rpc_error = None;
+    for url in &ordered {
+        let mut req = args.clone();
+        req.url = url.clone();
+        match provider_reply(outcall, req, &interpret).await {
+            Ok(value) => {
+                record_provider_ok(url);
+                let identity = provider_identity(url)?;
+                return Ok((value, identity));
+            }
+            Err(error) => {
+                if !error.rpc {
+                    record_provider_fail(url, now_ms());
+                }
+                last_error = public_error(&error.message, &ordered);
+                if error.rpc && rpc_error.is_none() {
+                    rpc_error = Some(last_error.clone());
+                }
+            }
+        }
+    }
+    Err(public_error(&rpc_error.unwrap_or(last_error), &ordered))
+}
+
+/// Sends a batch of JSON-RPC requests to one provider in a single HTTPS POST.
+/// If the provider rejects JSON-RPC batching, remembers that for 24 hours and
+/// transparently falls back to concurrent single calls.
+pub async fn json_rpc_batch_one<H: HttpOutcall>(
+    outcall: &H,
+    url: &str,
+    calls: &[RpcCall<'_>],
+) -> Result<Vec<Result<Value, String>>, String> {
+    if calls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let host = provider_host(url);
+    if calls.len() == 1 || method_unsupported(url, BATCH_CACHE_METHOD, now_ms()) {
+        return batch_fallback_singles(outcall, url, calls).await;
+    }
+    let payload: Vec<RPCRequest<'_>> = calls
+        .iter()
+        .enumerate()
+        .map(|(idx, call)| RPCRequest {
+            jsonrpc: "2.0",
+            method: call.method,
+            params: call.params,
+            id: (idx + 1) as u64,
+        })
+        .collect();
+    let body = serde_json::to_vec(&payload).map_err(|err| err.to_string())?;
+    let max_response_bytes = calls
+        .iter()
+        .fold(0u64, |acc, c| acc.saturating_add(c.max_response_bytes))
+        .clamp(SMALL_RESPONSE, BATCH_RESPONSE);
+    let args = HttpRequestArgs {
+        url: url.to_string(),
+        max_response_bytes: Some(max_response_bytes),
+        method: HttpMethod::POST,
+        headers: vec![
+            HttpHeader {
+                name: "content-type".to_string(),
+                value: "application/json".to_string(),
+            },
+            HttpHeader {
+                name: "user-agent".to_string(),
+                value: APP_AGENT.to_string(),
+            },
+        ],
+        body: Some(body),
+        transform: None,
+        is_replicated: Some(false),
+        pricing_version: Some(2),
+    };
+    let response = outcall
+        .request(&args)
+        .await
+        .map_err(|err| format!("provider {host} is unreachable: {err}"))?;
+    if response.status == 400u64 || response.status == 405u64 || response.status == 415u64 {
+        remember_unsupported(url, BATCH_CACHE_METHOD, now_ms());
+        return batch_fallback_singles(outcall, url, calls).await;
+    }
+    if response.status < 200u64 || response.status >= 300u64 {
+        return Err(format!(
+            "provider {host} answered with status {}: {}",
+            response.status,
+            excerpt(&response.body)
+        ));
+    }
+    let first = response.body.iter().find(|b| !b.is_ascii_whitespace());
+    if first == Some(&b'{') {
+        // Some RPC proxies reject JSON-RPC batch arrays with a single error object.
+        if let Ok(err_env) = serde_json::from_slice::<RPCResponse<Value>>(&response.body)
+            && matches!(
+                err_env.error,
+                RpcField::Present(ref e) if matches!(e.code, -32600 | -32601 | -32004)
+            )
+        {
+            remember_unsupported(url, BATCH_CACHE_METHOD, now_ms());
+            return batch_fallback_singles(outcall, url, calls).await;
+        }
+        return Err(format!(
+            "provider {host} returned object instead of JSON-RPC batch array"
+        ));
+    }
+    if first != Some(&b'[') {
+        return Err(format!(
+            "provider {host} did not return a JSON-RPC batch array"
+        ));
+    }
+    let items: Vec<RPCResponse<Value>> = serde_json::from_slice(&response.body).map_err(|err| {
+        format!(
+            "provider {host} answered with undecodable batch body: {err}, body: {}",
+            excerpt(&response.body)
+        )
+    })?;
+    if items.len() != calls.len() {
+        return Err(format!(
+            "provider {host} returned {} batch replies for {} requests",
+            items.len(),
+            calls.len()
+        ));
+    }
+    let mut ordered: Vec<Option<Result<Value, String>>> = vec![None; calls.len()];
+    for item in items {
+        if item.jsonrpc != "2.0" || item.id == 0 || item.id as usize > calls.len() {
+            return Err(format!(
+                "provider {host} answered with invalid JSON-RPC batch version or ID"
+            ));
+        }
+        let slot = &mut ordered[(item.id - 1) as usize];
+        if slot.is_some() {
+            return Err(format!(
+                "provider {host} answered with duplicate JSON-RPC batch ID {}",
+                item.id
+            ));
+        }
+        *slot = Some(match (item.result, item.error) {
+            (RpcField::Present(value), RpcField::Missing) => Ok(value),
+            (RpcField::Missing, RpcField::Present(err)) => Err(format!(
+                "provider {host}: JSON-RPC {}: {}",
+                err.code, err.message
+            )),
+            _ => {
+                return Err(format!(
+                    "provider {host} batch item must contain exactly one of result or error"
+                ));
+            }
+        });
+    }
+    Ok(ordered
+        .into_iter()
+        .map(|slot| slot.expect("every batch ID validated"))
+        .collect())
+}
+
+async fn batch_fallback_singles<H: HttpOutcall>(
+    outcall: &H,
+    url: &str,
+    calls: &[RpcCall<'_>],
+) -> Result<Vec<Result<Value, String>>, String> {
+    let options = OutcallOptions::default();
+    let results = futures::future::join_all(calls.iter().map(|call| {
+        let built = request_args(call, &options);
+        async move {
+            let mut args = built?;
+            args.url = url.to_string();
+            provider_reply(outcall, args, &as_is::<Value>)
+                .await
+                .map_err(|e| e.message)
+        }
+    }))
+    .await;
+    if results.iter().all(Result::is_err) {
+        return Err(results
+            .into_iter()
+            .next()
+            .and_then(Result::err)
+            .unwrap_or_else(|| "all single fallback calls failed".into()));
+    }
+    Ok(results)
+}
+
+/// Sends a batch of JSON-RPC calls to independent providers concurrently (1 POST
+/// per provider) until at least two complete batches succeed.
+pub async fn json_rpc_batch_two<H: HttpOutcall>(
+    outcall: &H,
+    providers: &[String],
+    calls: &[RpcCall<'_>],
+) -> Result<Vec<Vec<Result<Value, String>>>, String> {
+    if providers.len() < 2 {
+        return Err(format!(
+            "{} provider(s) configured, 2 must answer",
+            providers.len()
+        ));
+    }
+    let ordered = unique_ordered_providers(providers);
+    if ordered.len() < 2 {
+        return Err("2 independent HTTPS providers are required".into());
+    }
+    let mut batches = Vec::with_capacity(2);
+    let mut cursor = 0;
+    let mut last_error = "no provider answered".to_string();
+    while batches.len() < 2 && cursor < ordered.len() {
+        let count = (2 - batches.len()).min(ordered.len() - cursor);
+        let replies = futures::future::join_all(ordered[cursor..cursor + count].iter().map(
+            |url| async move { (url.as_str(), json_rpc_batch_one(outcall, url, calls).await) },
+        ))
+        .await;
+        cursor += count;
+        for (url, reply) in replies {
+            match reply {
+                Ok(batch) => {
+                    record_provider_ok(url);
+                    batches.push(batch);
+                }
+                Err(err) => {
+                    record_provider_fail(url, now_ms());
+                    last_error = public_error(&err, &ordered);
+                }
+            }
+        }
+    }
+    if batches.len() < 2 {
+        return Err(public_error(
+            &format!(
+                "only {} of the 2 answers needed came back; last failure: {last_error}",
+                batches.len()
+            ),
+            &ordered,
+        ));
+    }
+    Ok(batches)
+}
+
+fn request_args(call: &RpcCall<'_>, options: &OutcallOptions) -> Result<HttpRequestArgs, String> {
     let body = serde_json::to_vec(&RPCRequest {
         jsonrpc: "2.0",
         method: call.method,
@@ -359,6 +1101,16 @@ fn request_args(call: &RpcCall<'_>) -> Result<HttpRequestArgs, String> {
         id: 1,
     })
     .map_err(|err| err.to_string())?;
+    let transform = options
+        .transform_context
+        .as_ref()
+        .map(|context| TransformContext {
+            function: TransformFunc(candid::Func {
+                principal: crate::helper::canister_id(),
+                method: "transform_rpc_response".to_string(),
+            }),
+            context: context.clone(),
+        });
     Ok(HttpRequestArgs {
         url: String::new(),
         max_response_bytes: Some(call.max_response_bytes),
@@ -374,8 +1126,8 @@ fn request_args(call: &RpcCall<'_>) -> Result<HttpRequestArgs, String> {
             },
         ],
         body: Some(body),
-        transform: None,
-        is_replicated: Some(false),
+        transform,
+        is_replicated: Some(options.replicated),
         pricing_version: Some(2),
     })
 }
@@ -433,13 +1185,20 @@ async fn provider_reply<H: HttpOutcall, R: DeserializeOwned, T>(
             error: RpcField::Present(error),
             ..
         }) => {
+            let lower_msg = error.message.to_ascii_lowercase();
+            let unsupported = matches!(error.code, -32601 | -32004)
+                || (error.code == -32600
+                    && (lower_msg.contains("unsupported")
+                        || lower_msg.contains("not supported")
+                        || lower_msg.contains("does not exist")
+                        || lower_msg.contains("not found")));
             return Err(ProviderError {
                 message: format!(
                     "provider {host}: JSON-RPC {}: {}",
                     error.code, error.message
                 ),
                 rpc: true,
-                method_unsupported: matches!(error.code, -32601 | -32004),
+                method_unsupported: unsupported,
             });
         }
         Ok(RPCResponse {
@@ -690,7 +1449,7 @@ pub mod tests {
         agreement: Agreement<T>,
     ) -> Result<T, String>
     where
-        T: DeserializeOwned,
+        T: DeserializeOwned + Clone,
     {
         futures::executor::block_on(json_rpc_call(
             mock,
@@ -916,5 +1675,151 @@ pub mod tests {
         assert!(err.contains("429"), "{err}");
         assert!(err.len() < ERROR_BODY_EXCERPT + 100, "{err}");
         assert!(err.ends_with('…'), "{err}");
+    }
+
+    #[test]
+    fn two_of_n_queries_third_provider_when_first_two_disagree() {
+        clear_method_cache();
+        let mock = MockHttpOutcall::new(vec![
+            result(10.into()),
+            result(11.into()),
+            result(11.into()),
+        ]);
+        let value: u64 = call(&mock, &providers(3), Agreement::Two(same)).unwrap();
+        assert_eq!(value, 11);
+        assert_eq!(mock.urls().len(), 3);
+
+        let mock = MockHttpOutcall::new(vec![
+            result(Value::Null),
+            result("receipt".into()),
+            result("receipt".into()),
+        ]);
+        let value: Option<String> = call(
+            &mock,
+            &providers(3),
+            Agreement::TwoPrefer {
+                prefer: |a: &Option<String>, b: &Option<String>| (a == b).then(|| a.clone()),
+                fallback: |a, b| Ok(if a == b { a } else { None }),
+            },
+        )
+        .unwrap();
+        assert_eq!(value, Some("receipt".into()));
+        assert_eq!(mock.urls().len(), 3);
+    }
+
+    #[test]
+    fn provider_health_cooldown_rotates_failing_provider_to_back() {
+        clear_method_cache();
+        let urls = providers(3);
+        record_provider_fail_inner(&urls[0], 10_000);
+        let ordered = order_providers(urls.clone(), 12_000);
+        assert_eq!(
+            ordered,
+            vec![urls[1].clone(), urls[2].clone(), urls[0].clone()]
+        );
+        // After cooldown expires, configured order resumes.
+        let recovered = order_providers(urls.clone(), 20_000);
+        assert_eq!(recovered, urls);
+        clear_method_cache();
+    }
+
+    #[test]
+    fn json_rpc_batch_reorders_by_id_and_falls_back_when_unsupported() {
+        clear_method_cache();
+        let mock = MockHttpOutcall::new(vec![success_response(json!([
+            {"jsonrpc": "2.0", "id": 2, "result": "0x2"},
+            {"jsonrpc": "2.0", "id": 1, "result": "0x1"}
+        ]))]);
+        let calls = [
+            RpcCall {
+                method: "eth_chainId",
+                params: &[],
+                max_response_bytes: SMALL_RESPONSE,
+            },
+            RpcCall {
+                method: "eth_blockNumber",
+                params: &[],
+                max_response_bytes: SMALL_RESPONSE,
+            },
+        ];
+        let out = futures::executor::block_on(json_rpc_batch_one(
+            &mock,
+            "https://batch-ok.example",
+            &calls,
+        ))
+        .unwrap();
+        assert_eq!(out, vec![Ok(json!("0x1")), Ok(json!("0x2"))]);
+        assert_eq!(mock.urls().len(), 1);
+
+        // Provider returning -32600 error object triggers fallback and 24h cache.
+        let mock = MockHttpOutcall::new(vec![
+            success_response(
+                json!({"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch disabled"}}),
+            ),
+            result("0xa".into()),
+            result("0xb".into()),
+        ]);
+        let out = futures::executor::block_on(json_rpc_batch_one(
+            &mock,
+            "https://no-batch.example",
+            &calls,
+        ))
+        .unwrap();
+        assert_eq!(out, vec![Ok(json!("0xa")), Ok(json!("0xb"))]);
+        assert!(method_unsupported(
+            "https://no-batch.example",
+            BATCH_CACHE_METHOD,
+            now_ms()
+        ));
+        clear_method_cache();
+    }
+
+    #[test]
+    fn transform_rpc_response_strips_headers_and_clamps_moving_slots_and_blocks() {
+        let mk = |body: Value, context: Vec<u8>| {
+            transform_rpc_response(TransformArgs {
+                response: HttpRequestResult {
+                    status: 200u64.into(),
+                    headers: vec![HttpHeader {
+                        name: "date".into(),
+                        value: "non-deterministic".into(),
+                    }],
+                    body: serde_json::to_vec(&body).unwrap(),
+                },
+                context,
+            })
+        };
+        // Two replicas observing different slots >= 500 produce byte-identical bodies.
+        let r1 = mk(
+            json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":501},"value":[{"slot":400,"confirmations":null,"confirmationStatus":"finalized","err":null}]}}),
+            transform_mode::with_u64(transform_mode::SOL_STATUSES, 500),
+        );
+        let r2 = mk(
+            json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":509},"value":[{"slot":400,"confirmations":null,"confirmationStatus":"finalized","err":null}]}}),
+            transform_mode::with_u64(transform_mode::SOL_STATUSES, 500),
+        );
+        assert!(r1.headers.is_empty());
+        assert_eq!(r1.body, r2.body);
+
+        // Full EVM block header transform strips massive `transactions` list.
+        let hdr = mk(
+            json!({"jsonrpc":"2.0","id":1,"result":{"number":"0x64","hash":"0xAABB","transactions":["0x1","0x2","0x3"]}}),
+            vec![transform_mode::EVM_BLOCK_HEADER],
+        );
+        let parsed: Value = serde_json::from_slice(&hdr.body).unwrap();
+        assert_eq!(parsed["result"]["number"], "0x64");
+        assert_eq!(parsed["result"]["hash"], "0xaabb");
+        assert!(parsed["result"].get("transactions").is_none());
+
+        // EVM min-block & min-nonce clamp identically across moving tips.
+        let b1 = mk(
+            json!({"jsonrpc":"2.0","id":1,"result":"0x70"}),
+            transform_mode::with_u64(transform_mode::EVM_MIN_BLOCK, 100),
+        );
+        let b2 = mk(
+            json!({"jsonrpc":"2.0","id":1,"result":"0x99"}),
+            transform_mode::with_u64(transform_mode::EVM_MIN_BLOCK, 100),
+        );
+        assert_eq!(b1.body, b2.body);
     }
 }

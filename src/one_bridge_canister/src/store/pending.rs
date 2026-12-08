@@ -9,7 +9,15 @@ thread_local! {
     static TASKS: RefCell<StableBTreeMap<u64, BridgeLogLocal, Memory>> = RefCell::new(StableBTreeMap::init(memory(mem::PENDING_TASKS)));
     static INDEX: RefCell<StableBTreeMap<Vec<u8>, u64, Memory>> = RefCell::new(StableBTreeMap::init(memory(mem::PENDING_INDEX)));
     static NEXT_ID: RefCell<StableCell<u64, Memory>> = RefCell::new(StableCell::init(memory(mem::NEXT_ID), 1));
+    /// Becomes `true` once post-upgrade `wake_all` finishes re-indexing all
+    /// pre-existing pending tasks into namespaces 7 (unconfirmed deposits) and
+    /// 8 (all live unfinalized EVM payouts).
+    static SECONDARY_INDEX_READY: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Cap on deferred task rewrites inside a single `select_due_for_round` call
+/// so a large same-chain backlog does not thrash stable memory.
+const MAX_DEFER_REWRITES_PER_ROUND: usize = 32;
 
 /// How long a task that would sign on an EVM chain whose nonce another task
 /// holds waits before it is looked at again: about a block, after which the
@@ -123,6 +131,14 @@ fn suffix(mut prefix: Vec<u8>, id: u64) -> Vec<u8> {
     prefix
 }
 
+fn unconfirmed_deposit_prefix(user: &Principal, chain: &str) -> Vec<u8> {
+    let mut key = vec![7];
+    key.extend_from_slice(&UserLogKey::new(user, 0).0[..UserLogKey::SIZE - 8]);
+    key.extend_from_slice(chain.as_bytes());
+    key.push(0);
+    key
+}
+
 fn keys(task: &BridgeLog) -> Vec<Vec<u8>> {
     let mut keys = vec![
         suffix(user_prefix(&task.user), task.task_id),
@@ -140,6 +156,17 @@ fn keys(task: &BridgeLog) -> Vec<Vec<u8>> {
         && let Some(chain) = &task.error_chain
     {
         keys.push(suffix(chain_prefix(4, chain.name()), task.task_id));
+    }
+    if !task.from_tx.is_finalized() && matches!(task.from, BridgeTarget::Evm(_)) {
+        keys.push(suffix(
+            unconfirmed_deposit_prefix(&task.user, task.from.name()),
+            task.task_id,
+        ));
+    }
+    if task.payout_may_execute()
+        && let BridgeTarget::Evm(chain) = &task.to
+    {
+        keys.push(suffix(chain_prefix(8, chain), task.task_id));
     }
     keys
 }
@@ -274,22 +301,108 @@ pub fn user_count(user: Principal, cap: usize) -> usize {
     prefix_ids(user_prefix(&user), cap, None).len()
 }
 pub fn unconfirmed_deposit(user: Principal, chain: &BridgeTarget) -> bool {
+    if matches!(chain, BridgeTarget::Evm(_)) && SECONDARY_INDEX_READY.get() {
+        return prefix_ids(unconfirmed_deposit_prefix(&user, chain.name()), 16, None)
+            .into_iter()
+            .filter_map(get)
+            .any(|task| task.from == *chain && !task.from_tx.is_finalized());
+    }
     prefix_ids(user_prefix(&user), 1001, None)
         .into_iter()
         .filter_map(get)
         .any(|task| task.from == *chain && !task.from_tx.is_finalized())
 }
+#[cfg(test)]
 pub fn chain_error(chain: &BridgeTarget) -> Option<String> {
-    prefix_ids(chain_prefix(4, chain.name()), 1, None)
-        .into_iter()
-        .find_map(get)
-        .and_then(|t| t.error)
+    chain_error_at_least(chain, 1)
 }
 
+/// Returns a sample transient error for `chain` only when at least `min_tasks`
+/// distinct pending tasks currently report one, preventing a single user's
+/// front-run broadcast failure or one-off RPC blip from gating the whole chain.
+pub fn chain_error_at_least(chain: &BridgeTarget, min_tasks: usize) -> Option<String> {
+    let ids = prefix_ids(chain_prefix(4, chain.name()), min_tasks.max(1), None);
+    if ids.len() < min_tasks.max(1) {
+        return None;
+    }
+    ids.into_iter().find_map(get).and_then(|t| t.error)
+}
+
+#[cfg(test)]
 pub fn chain_reserved_by_other(chain: &str, id: u64) -> bool {
     prefix_ids(chain_prefix(3, chain), 2, None)
         .into_iter()
         .any(|owner| owner != id)
+}
+
+/// Number of distinct unmined EVM payouts currently holding a nonce on `chain`,
+/// excluding `exclude_id` (and deduplicating tasks that share one batch tx).
+pub fn live_unmined_evm_count(chain: &str, exclude_id: Option<u64>) -> usize {
+    let mut seen_nonces = BTreeSet::new();
+    let mut unnumbered = 0usize;
+    for id in prefix_ids(chain_prefix(3, chain), 128, None) {
+        if Some(id) == exclude_id {
+            continue;
+        }
+        let Some(task) = get(id) else { continue };
+        match task_evm_nonce(&task) {
+            Some(nonce) => {
+                seen_nonces.insert(nonce);
+            }
+            None => unnumbered += 1,
+        }
+    }
+    seen_nonces.len().saturating_add(unnumbered)
+}
+
+fn task_evm_nonce(task: &BridgeLog) -> Option<u64> {
+    if let Some(TxMeta {
+        deadline: TxDeadline::Nonce(n),
+        ..
+    }) = task.to_meta
+    {
+        return Some(n);
+    }
+    let attempt_id = task.payout_attempt?;
+    let entry = journal::get(attempt_id)?;
+    if let Some((_, meta)) = entry.signed
+        && let TxDeadline::Nonce(n) = meta.deadline
+    {
+        return Some(n);
+    }
+    if let Some(journal::Request::Signature {
+        deadline: TxDeadline::Nonce(n),
+        ..
+    }) = entry.request
+    {
+        return Some(n);
+    }
+    None
+}
+
+/// Highest EVM nonce among all live unfinalized payouts (both mined and unmined)
+/// on `chain`. Used so a shallow reorg or lagging RPC node cannot cause a new
+/// payout to collide with an already-signed unfinalized payout's nonce.
+pub fn max_live_evm_nonce(chain: &str, exclude_id: Option<u64>) -> Option<u64> {
+    let mut max_nonce: Option<u64> = None;
+    let ids = if SECONDARY_INDEX_READY.get() {
+        prefix_ids(chain_prefix(8, chain), 512, None)
+    } else {
+        TASKS.with_borrow(|tasks| tasks.keys().take(512).collect())
+    };
+    for id in ids {
+        if Some(id) == exclude_id {
+            continue;
+        }
+        let Some(task) = get(id) else { continue };
+        if !task.payout_may_execute() || task.to.name() != chain {
+            continue;
+        }
+        if let Some(n) = task_evm_nonce(&task) {
+            max_nonce = Some(max_nonce.map_or(n, |cur| cur.max(n)));
+        }
+    }
+    max_nonce
 }
 
 pub fn next_due() -> Option<u64> {
@@ -301,11 +414,53 @@ pub fn next_due() -> Option<u64> {
     })
 }
 
-/// Administrative restarts and upgrades wake existing backoffs in bounded
-/// batches. No growing queue is serialized or rewritten in a single message.
+/// Administrative restarts and upgrades wake existing backoffs and repair
+/// namespaces 7 & 8 in bounded batches (backfilling tasks written by v0.6.1
+/// and pruning stale keys left behind after a rollback to v0.6.1).
 pub fn wake_all() {
+    SECONDARY_INDEX_READY.set(false);
+    prune_secondary_after(None);
+}
+
+fn prune_secondary_after(after: Option<Vec<u8>>) {
+    let start = after.map(Excluded).unwrap_or_else(|| Included(vec![7]));
+    let batch: Vec<(Vec<u8>, u64)> = INDEX.with_borrow(|index| {
+        index
+            .range((start, Excluded(vec![9])))
+            .take(128)
+            .map(|e| (e.key().clone(), e.value()))
+            .collect()
+    });
+    let stale: Vec<Vec<u8>> = batch
+        .iter()
+        .filter(|(key, id)| get(*id).is_none_or(|task| !keys(&task).contains(key)))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if !stale.is_empty() {
+        INDEX.with_borrow_mut(|index| {
+            for key in stale {
+                index.remove(&key);
+            }
+        });
+    }
+    if batch.len() == 128 {
+        let last = batch.last().expect("batch").0.clone();
+        #[cfg(not(test))]
+        {
+            ic_cdk_timers::set_timer(Duration::ZERO, async move {
+                prune_secondary_after(Some(last));
+            });
+            return;
+        }
+        #[cfg(test)]
+        {
+            prune_secondary_after(Some(last));
+            return;
+        }
+    }
     wake_after(None);
 }
+
 fn wake_after(after: Option<u64>) {
     let ids = TASKS.with_borrow(|tasks| {
         tasks
@@ -320,6 +475,20 @@ fn wake_after(after: Option<u64>) {
                 task.poll_attempts = 0;
             }
         });
+        // `write_task` diffs `old_keys` vs `new_keys`, so tasks written under
+        // v0.6.1 (before namespaces 7 & 8 existed) need explicit backfill here.
+        if let Some(task) = get(*id) {
+            INDEX.with_borrow_mut(|index| {
+                for key in keys(&task) {
+                    if matches!(key.first(), Some(7 | 8)) {
+                        index.insert(key, *id);
+                    }
+                }
+            });
+        }
+    }
+    if ids.len() < 128 {
+        SECONDARY_INDEX_READY.set(true);
     }
     #[cfg(not(test))]
     if ids.len() == 128 {
@@ -328,10 +497,120 @@ fn wake_after(after: Option<u64>) {
             wake_after(Some(last));
         });
     }
+    #[cfg(test)]
+    if ids.len() == 128 {
+        let last = *ids.last().expect("batch");
+        wake_after(Some(last));
+    }
+}
+
+/// Fair round-robin selection across chains with EVM nonce-window and batch
+/// awareness:
+/// - Unfinalized deposit polls are never blocked by the destination EVM chain's
+///   nonce reservation (`settle_deposit` can finish concurrently).
+/// - Fast ICP payouts and Solana tasks cannot be starved behind a backlog on
+///   one busy EVM chain.
+/// - Deferred stable-memory rewrites are capped per round.
+pub fn select_due_for_round(now: u64, limit: usize) -> Vec<BridgeLog> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let due: Vec<u64> = INDEX.with_borrow(|index| {
+        index
+            .range(vec![2]..vec![3])
+            .take(512)
+            .take_while(|e| u64::from_be_bytes(e.key()[1..9].try_into().expect("due key")) <= now)
+            .map(|e| e.value())
+            .collect()
+    });
+    let mut buckets: std::collections::BTreeMap<String, VecDeque<BridgeLog>> =
+        std::collections::BTreeMap::new();
+    let mut evm_sign_count: HashMap<String, usize> = HashMap::new();
+    let mut evm_unmined_cache: HashMap<String, usize> = HashMap::new();
+    let mut deferred = 0usize;
+
+    for id in due {
+        let Some(task) = get(id) else { continue };
+        let needs_evm_sign = task.from_tx.is_finalized()
+            && task.to_tx.is_none()
+            && matches!(task.to, BridgeTarget::Evm(_));
+        if needs_evm_sign && let BridgeTarget::Evm(chain) = &task.to {
+            let (window, batch_max, block_time_ms) = STATE.with_borrow(|s| {
+                let window = usize::from(s.chain_nonce_window(chain));
+                let batch_max = s
+                    .evm_routers
+                    .get(chain)
+                    .map(|r| usize::from(r.batch_payout_max.max(1)))
+                    .unwrap_or(1);
+                (window, batch_max, s.chain_block_time_ms(chain))
+            });
+            let unmined = *evm_unmined_cache
+                .entry(chain.clone())
+                .or_insert_with(|| live_unmined_evm_count(chain, None));
+            let free_slots = window.saturating_sub(unmined);
+            let max_pick = if task.holds_nonce() {
+                free_slots.saturating_add(1).saturating_mul(batch_max)
+            } else {
+                free_slots.saturating_mul(batch_max)
+            };
+            let used = evm_sign_count.get(chain).copied().unwrap_or(0);
+            if used >= max_pick {
+                if deferred < MAX_DEFER_REWRITES_PER_ROUND {
+                    let wait = if free_slots == 0 {
+                        block_time_ms.clamp(2_000, NONCE_HELD_RETRY_MS)
+                    } else {
+                        CHAIN_BUSY_RETRY_MS
+                    };
+                    update(id, |t| t.next_poll_at = now.saturating_add(wait));
+                    deferred += 1;
+                }
+                continue;
+            }
+            *evm_sign_count.entry(chain.clone()).or_insert(0) = used + 1;
+        }
+        let lane = if !task.from_tx.is_finalized() {
+            format!("in:{}", task.from.name())
+        } else {
+            format!("out:{}", task.to.name())
+        };
+        buckets.entry(lane).or_default().push_back(task);
+    }
+
+    // Prioritize fast local ICP payouts first (0 external RPCs), then drain
+    // remaining lanes round-robin so no single chain monopolizes the round.
+    let mut picked = Vec::with_capacity(limit);
+    if let Some(icp_out) = buckets.get_mut("out:ICP") {
+        let icp_quota = (limit / 2).max(1);
+        while picked.len() < icp_quota
+            && let Some(task) = icp_out.pop_front()
+        {
+            picked.push(task);
+        }
+    }
+    let lane_keys: Vec<String> = buckets.keys().cloned().collect();
+    while picked.len() < limit {
+        let mut added = false;
+        for key in &lane_keys {
+            if picked.len() == limit {
+                break;
+            }
+            if let Some(queue) = buckets.get_mut(key)
+                && let Some(task) = queue.pop_front()
+            {
+                picked.push(task);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    picked
 }
 
 /// Bounded work and fair due-time ordering; reservations do not confer global
 /// priority. Blocked tasks move behind other ready tasks while their chain waits.
+#[cfg(test)]
 pub fn select_due(now: u64, limit: usize) -> Vec<BridgeLog> {
     let due: Vec<u64> = INDEX.with_borrow(|index| {
         index
@@ -544,5 +823,98 @@ mod tests {
         assert!(page[0].from_meta.as_ref().unwrap().raw.is_none());
         assert!(get(t.task_id).unwrap().from_meta.unwrap().raw.is_some());
         assert!(self::super::page(Some(t.user), 1, Some(t.task_id)).is_empty());
+    }
+
+    #[test]
+    fn select_due_for_round_allows_unfinalized_deposits_and_tracks_live_nonces() {
+        reset();
+        STATE.with_borrow_mut(|s| {
+            s.chain_configs.insert(
+                "ETH".into(),
+                ChainConfig {
+                    nonce_window: Some(1),
+                    ..Default::default()
+                },
+            );
+        });
+        let mut holder = task("ETH");
+        holder.to_tx = Some(BridgeTx::Evm(false, [5; 32].into()));
+        holder.to_meta = Some(TxMeta {
+            deadline: TxDeadline::Nonce(10),
+            raw: None,
+            svm_validity: None,
+        });
+        insert(&holder);
+        // An unfinalized deposit targeting ETH must NOT be blocked by ETH's payout nonce!
+        let mut incoming = task("ETH");
+        incoming.from = BridgeTarget::Sol;
+        incoming.from_tx = BridgeTx::Sol(false, [6; 64].into());
+        insert(&incoming);
+        let picked = ids(select_due_for_round(0, 8));
+        assert!(picked.contains(&holder.task_id));
+        assert!(picked.contains(&incoming.task_id));
+
+        // Even once mined, max_live_evm_nonce still remembers nonce 10 until finalized!
+        update(holder.task_id, |t| t.payout_mined = Some(true));
+        assert_eq!(max_live_evm_nonce("ETH", None), Some(10));
+        assert_eq!(max_live_evm_nonce("ETH", Some(holder.task_id)), None);
+
+        // Single transient error does not hit threshold 3.
+        update(holder.task_id, |t| {
+            t.error = Some("blip".into());
+            t.error_chain = Some(BridgeTarget::Evm("ETH".into()));
+        });
+        assert!(chain_error_at_least(&BridgeTarget::Evm("ETH".into()), 1).is_some());
+        assert!(chain_error_at_least(&BridgeTarget::Evm("ETH".into()), 3).is_none());
+        STATE.with_borrow_mut(|s| s.chain_configs.remove("ETH"));
+    }
+
+    #[test]
+    fn wake_all_backfills_v061_tasks_and_prunes_rollback_orphans() {
+        reset();
+        // 1. Simulate tasks written by v0.6.1 (no namespace 7 or 8 keys in INDEX).
+        let mut deposit = task("ICP");
+        deposit.from = BridgeTarget::Evm("ETH".into());
+        deposit.from_tx = BridgeTx::Evm(false, [0x11; 32].into());
+        insert(&deposit);
+        let mut payout = task("ETH");
+        payout.to_tx = Some(BridgeTx::Evm(false, [0x22; 32].into()));
+        payout.to_meta = Some(TxMeta {
+            deadline: TxDeadline::Nonce(42),
+            raw: None,
+            svm_validity: None,
+        });
+        insert(&payout);
+        INDEX.with_borrow_mut(|index| {
+            let legacy_strip: Vec<Vec<u8>> = index
+                .range((Included(vec![7]), Excluded(vec![9])))
+                .map(|e| e.key().clone())
+                .collect();
+            for k in legacy_strip {
+                index.remove(&k);
+            }
+        });
+        wake_all();
+        assert!(SECONDARY_INDEX_READY.get());
+        assert!(unconfirmed_deposit(
+            deposit.user,
+            &BridgeTarget::Evm("ETH".into())
+        ));
+        assert_eq!(max_live_evm_nonce("ETH", None), Some(42));
+
+        // 2. Simulate rollback to v0.6.1 deleting TASKS without clearing namespaces 7 & 8.
+        TASKS.with_borrow_mut(|tasks| {
+            tasks.remove(&deposit.task_id);
+            tasks.remove(&payout.task_id);
+        });
+        wake_all();
+        assert!(!unconfirmed_deposit(
+            deposit.user,
+            &BridgeTarget::Evm("ETH".into())
+        ));
+        assert_eq!(max_live_evm_nonce("ETH", None), None);
+        let remaining_7_8 =
+            INDEX.with_borrow(|index| index.range((Included(vec![7]), Excluded(vec![9]))).count());
+        assert_eq!(remaining_7_8, 0);
     }
 }
