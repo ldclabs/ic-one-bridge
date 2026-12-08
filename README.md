@@ -90,7 +90,7 @@ return those fields.
 Missing keys and metadata are initialized independently. Temporary initialization failures retry
 after 5 seconds with backoff capped at 5 minutes; explicit ledger/mint metadata mismatches require
 configuration correction. Within a finalization round, Solana status batches only delay the tasks
-that need them, and ICP payouts share a ledger-fee read.
+that need them, and ICP payouts leave the ledger fee unset instead of reading it.
 
 Public signing/RPC work is subsidized within configurable quotas: 12 requests per user and 120
 requests globally per IC clock hour by default, with a 2T-cycle reserve plus 100B cycles of headroom

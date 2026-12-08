@@ -694,11 +694,15 @@ pub fn start_signature(id: u64) -> Result<Request, String> {
     Ok(request)
 }
 
-/// A signature intent the signer refused outright: nothing was signed, so a
-/// fresh intent cannot pay twice.
+/// An open signature intent the signer refused outright: nothing was signed,
+/// so a fresh intent cannot pay twice. Already-handled attempts (including
+/// ones closed by v0.6.1) and manually reconciled entries stay left for an
+/// administrator.
 pub fn signature_refused(entry: &Entry) -> bool {
     matches!(entry.phase, Phase::Rejected(_))
         && entry.signed.is_none()
+        && entry.reconciliation.is_none()
+        && !entry.handled
         && matches!(entry.request, Some(Request::Signature { .. }))
 }
 

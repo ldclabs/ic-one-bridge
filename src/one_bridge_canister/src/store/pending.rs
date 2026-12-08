@@ -499,11 +499,19 @@ mod tests {
         );
 
         // Once it is mined its nonce is spent, and both are worked on.
-        update(holder.task_id, |t| t.payout_mined = true);
+        update(holder.task_id, |t| t.payout_mined = Some(true));
         assert!(!chain_reserved_by_other("ETH", signer.task_id));
         assert_eq!(
             ids(select_due(NONCE_HELD_RETRY_MS, 3)),
             vec![holder.task_id, signer.task_id]
+        );
+
+        // If a reorg moves it back to pending, it reclaims the chain's nonce.
+        update(holder.task_id, |t| t.payout_mined = None);
+        assert!(chain_reserved_by_other("ETH", signer.task_id));
+        assert_eq!(
+            ids(select_due(NONCE_HELD_RETRY_MS, 3)),
+            vec![holder.task_id]
         );
     }
 

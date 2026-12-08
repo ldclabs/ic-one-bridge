@@ -399,8 +399,8 @@ pub struct LogRuntime {
     pub error_chain: Option<BridgeTarget>,
     /// EVM: the payout is in a block. Its nonce is spent, so it no longer
     /// holds the chain's reservation while it waits to finalize.
-    #[serde(default)]
-    pub payout_mined: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payout_mined: Option<bool>,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -490,7 +490,7 @@ impl From<BridgeLogLocal> for BridgeLog {
                 next_poll_at: log.next_poll_at,
                 poll_attempts: log.poll_attempts,
                 error_chain: log.error_chain.clone(),
-                payout_mined: log.payout_mined,
+                payout_mined: log.payout_mined.then_some(true),
             }),
             id: log.id,
             user: log.user,
@@ -522,7 +522,7 @@ impl From<BridgeLog> for BridgeLogLocal {
             next_poll_at: log.next_poll_at,
             poll_attempts: log.poll_attempts,
             error_chain: log.error_chain.clone(),
-            payout_mined: log.payout_mined,
+            payout_mined: log.payout_mined.unwrap_or(false),
             id: log.id,
             user: log.user,
             from: log.from,
@@ -566,11 +566,16 @@ impl BridgeLog {
         self.from_tx.is_finalized() && self.to_tx.as_ref().is_some_and(|tx| tx.is_finalized())
     }
 
+    /// Whether the task's unfinalized EVM payout has been included in a block.
+    pub fn is_payout_mined(&self) -> bool {
+        self.payout_mined.unwrap_or(false)
+    }
+
     /// Whether the task holds its EVM chain's next nonce: a payout that may
     /// still execute and is not in a block yet. Only one task holds it, so
     /// no two payouts are signed with the same nonce.
     pub fn holds_nonce(&self) -> bool {
-        self.payout_may_execute() && !self.payout_mined
+        self.payout_may_execute() && !self.is_payout_mined()
     }
 
     /// Whether the payout has been handed to a chain and not confirmed yet.

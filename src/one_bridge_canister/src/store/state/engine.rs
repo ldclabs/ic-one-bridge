@@ -56,7 +56,7 @@ pub(super) async fn finalize_bridging() {
         Operation(u64),
     }
     enum Done {
-        Task(Box<TaskOutcome>, (bool, bool, bool)),
+        Task(Box<TaskOutcome>, (bool, bool, bool, bool)),
         Operation(Result<BridgeTx, String>),
     }
     use futures::StreamExt;
@@ -203,6 +203,7 @@ fn conclude_payout_attempt(task: &mut BridgeLog) {
             journal::handled(id);
             task.payout_attempt = None;
             task.payout_started_at = 0;
+            task.payout_mined = None;
         } else {
             task.payout_resolution = Some(PayoutResolution::Failed);
         }
@@ -218,6 +219,7 @@ fn conclude_payout_attempt(task: &mut BridgeLog) {
             journal::handled(id);
             task.payout_attempt = None;
             task.payout_started_at = 0;
+            task.payout_mined = None;
             task.payout_resolution = None;
         }
         Some(PayoutResolution::Failed) => {
@@ -447,7 +449,7 @@ fn verify_evm_payout(chain: &str, task: &BridgeLog, receipt: &EvmReceipt) -> Res
 fn record_payout(task: &mut BridgeLog, tx: BridgeTx, meta: Option<TxMeta>, now_ms: u64) {
     task.to_tx = Some(tx);
     task.to_meta = meta;
-    task.payout_mined = false;
+    task.payout_mined = None;
     if task.payout_started_at == 0 {
         task.payout_started_at = now_ms;
     }
@@ -456,7 +458,7 @@ fn record_payout(task: &mut BridgeLog, tx: BridgeTx, meta: Option<TxMeta>, now_m
 /// Drops a payout that can never land, so the next round pays afresh.
 fn drop_dead_payout(task: &mut BridgeLog) {
     task.payout_resolution = Some(PayoutResolution::Expired);
-    task.payout_mined = false;
+    task.payout_mined = None;
     task.to_tx = None;
     task.to_meta = None;
 }
@@ -551,6 +553,7 @@ async fn settle_payout(
             match status {
                 TxStatus::Confirmed(receipt) => {
                     task.payout_resolution = Some(PayoutResolution::Incomplete);
+                    task.payout_mined = None;
                     verify_evm_payout(&chain, task, &receipt)?;
                     task.payout_resolution = Some(PayoutResolution::Completed);
                     task.to_tx = Some(BridgeTx::Evm(true, hash));
@@ -560,10 +563,13 @@ async fn settle_payout(
                 // Its nonce is spent: the next payout on this chain may be
                 // signed while this one waits to finalize.
                 TxStatus::Mined => {
-                    task.payout_mined = true;
+                    task.payout_mined = Some(true);
                     Ok(())
                 }
                 TxStatus::Pending { seen } => {
+                    // Reclaim the chain's nonce reservation if the mining block
+                    // was reorged out before finality.
+                    task.payout_mined = None;
                     if !seen {
                         rebroadcast(&task.to, task.to_meta.as_ref(), since, now_ms).await;
                     }
@@ -575,6 +581,7 @@ async fn settle_payout(
                 // administrator.
                 TxStatus::Failed(reason) => {
                     task.payout_resolution = Some(PayoutResolution::Failed);
+                    task.payout_mined = None;
                     Err(TaskFault::Stuck(format!(
                         "{chain}: outgoing transaction {tx_hash} {reason}; retry or close this task"
                     )))
@@ -899,6 +906,72 @@ mod tests {
         conclude_payout_attempt(&mut task);
         assert_eq!(task.payout_attempt, Some(id));
         assert!(!journal::get(id).unwrap().handled);
+    }
+
+    #[test]
+    fn closed_v061_and_reconciled_rejected_signatures_stay_stuck_on_recheck() {
+        // v0.6.1 closed refused signatures with payout_resolution = Failed and handled = true.
+        let (legacy_task, legacy_id) = attempt(7_004, signature(), false);
+        journal::handled(legacy_id);
+        pending::update(legacy_task.task_id, |t| {
+            t.payout_resolution = Some(PayoutResolution::Failed);
+            t.stuck = true;
+            t.error = Some("ETH: threshold signature failed".into());
+        });
+        recheck_task(&legacy_task.from_tx, legacy_task.user, false).unwrap();
+        let mut legacy = pending::get(legacy_task.task_id).unwrap();
+        assert!(!journal::signature_refused(
+            &journal::get(legacy_id).unwrap()
+        ));
+        assert!(matches!(
+            payout_fault(&legacy, "operation already has a signature attempt".into()),
+            TaskFault::Stuck(_)
+        ));
+        conclude_payout_attempt(&mut legacy);
+        assert_eq!(legacy.payout_attempt, Some(legacy_id));
+        assert_eq!(legacy.payout_resolution, Some(PayoutResolution::Failed));
+
+        // Manually reconciled NotExecuted signature also must never spin as Transient.
+        let (rec_task, rec_id) = attempt(7_005, signature(), true);
+        let rev = journal::get(rec_id).unwrap().revision;
+        journal::resolve(
+            rec_id,
+            rev,
+            Resolution::NotExecuted,
+            "verified on chain that no signature was produced".into(),
+            rec_task.user,
+        )
+        .unwrap();
+        // Even before handled/apply_payout_resolution runs, reconciliation marks it non-self-healing.
+        assert!(!journal::signature_refused(&journal::get(rec_id).unwrap()));
+        apply_payout_resolution(rec_id, rec_task.task_id, &Resolution::NotExecuted);
+        recheck_task(&rec_task.from_tx, rec_task.user, false).unwrap();
+        let mut rec = pending::get(rec_task.task_id).unwrap();
+        assert!(matches!(
+            payout_fault(&rec, "operation already has a signature attempt".into()),
+            TaskFault::Stuck(_)
+        ));
+        conclude_payout_attempt(&mut rec);
+        assert_eq!(rec.payout_attempt, Some(rec_id));
+        assert_eq!(rec.payout_resolution, Some(PayoutResolution::Failed));
+    }
+
+    #[test]
+    fn task_progress_tracks_mined_and_reorged_payouts() {
+        let mut task = crate::store::tests::log(
+            Principal::from_slice(&[61]),
+            BridgeTarget::Icp,
+            BridgeTarget::Evm("ETH".into()),
+            BridgeTx::Icp(true, 7_006),
+        );
+        task.to_tx = Some(BridgeTx::Evm(false, [2; 32].into()));
+        let unmined = task_progress(&task);
+        task.payout_mined = Some(true);
+        let mined = task_progress(&task);
+        task.payout_mined = None;
+        let reorged = task_progress(&task);
+        assert_ne!(unmined, mined);
+        assert_eq!(unmined, reorged);
     }
 
     #[test]

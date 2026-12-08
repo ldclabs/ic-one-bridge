@@ -184,11 +184,145 @@ fn stored_logs_leave_default_runtime_fields_out() {
     assert_eq!((decoded.task_id, decoded.next_poll_at), (42, 0));
 
     task.next_poll_at = 7;
-    task.payout_mined = true;
+    task.payout_mined = Some(true);
     let bytes = stored(&task);
     assert!(has(&bytes, b"next_poll_at") && has(&bytes, b"payout_mined"));
     let decoded: BridgeLogLocal = cbor_from_slice(&bytes).unwrap();
     assert_eq!((decoded.next_poll_at, decoded.payout_mined), (7, true));
+    let round_tripped = BridgeLog::from(decoded);
+    assert_eq!(round_tripped.payout_mined, Some(true));
+    assert!(round_tripped.is_payout_mined());
+}
+
+#[test]
+fn log_runtime_is_bidirectionally_compatible_with_v061_candid_and_cbor() {
+    #[derive(Clone, CandidType, Serialize, Deserialize)]
+    struct LogRuntimeV061 {
+        task_id: u64,
+        ledger: Option<Principal>,
+        payout_attempt: Option<u64>,
+        payout_resolution: Option<PayoutResolution>,
+        next_poll_at: u64,
+        poll_attempts: u32,
+        error_chain: Option<BridgeTarget>,
+    }
+
+    #[derive(Clone, CandidType, Deserialize)]
+    struct BridgeLogV061 {
+        runtime: Option<LogRuntimeV061>,
+        id: Option<u64>,
+        user: Principal,
+        from: BridgeTarget,
+        to: BridgeTarget,
+        icp_amount: u128,
+        fee: u128,
+        from_tx: BridgeTx,
+        to_tx: Option<BridgeTx>,
+        to_addr: Option<String>,
+        created_at: u64,
+        finalized_at: u64,
+        error: Option<String>,
+        stuck: bool,
+        payout_started_at: u64,
+        from_meta: Option<TxMeta>,
+        to_meta: Option<TxMeta>,
+    }
+
+    let old_runtime = LogRuntimeV061 {
+        task_id: 191,
+        ledger: Some(principal(&[9])),
+        payout_attempt: Some(192),
+        payout_resolution: Some(PayoutResolution::Completed),
+        next_poll_at: 123_456,
+        poll_attempts: 4,
+        error_chain: Some(evm("BNB")),
+    };
+    let old_log = BridgeLogV061 {
+        runtime: Some(old_runtime.clone()),
+        id: Some(168),
+        user: principal(&[5]),
+        from: BridgeTarget::Icp,
+        to: evm("BNB"),
+        icp_amount: 100,
+        fee: 1,
+        from_tx: BridgeTx::Icp(true, 5),
+        to_tx: Some(BridgeTx::Evm(true, [2; 32].into())),
+        to_addr: None,
+        created_at: 1,
+        finalized_at: 2,
+        error: None,
+        stuck: false,
+        payout_started_at: 1,
+        from_meta: None,
+        to_meta: None,
+    };
+
+    // Candid: v0.6.1 -> current must preserve `runtime` instead of collapsing `opt LogRuntime` to None.
+    let encoded_old = candid::encode_one(&old_log).unwrap();
+    let decoded_new: BridgeLog = candid::decode_one(&encoded_old).unwrap();
+    let rt = decoded_new
+        .runtime
+        .as_ref()
+        .expect("v0.6.1 runtime must survive Candid decoding");
+    assert_eq!(rt.task_id, 191);
+    assert_eq!(rt.payout_attempt, Some(192));
+    assert_eq!(rt.next_poll_at, 123_456);
+    assert_eq!(rt.poll_attempts, 4);
+    assert_eq!(rt.payout_mined, None);
+    assert!(!decoded_new.is_payout_mined());
+
+    // Candid: current -> v0.6.1 preserves `runtime` whether `payout_mined` is None or Some(true).
+    for mined in [None, Some(true)] {
+        let mut current = decoded_new.clone();
+        current.payout_mined = mined;
+        let encoded_new = candid::encode_one(&current).unwrap();
+        let decoded_old: BridgeLogV061 = candid::decode_one(&encoded_new).unwrap();
+        let old_rt = decoded_old.runtime.expect("v0.6.1 client keeps runtime");
+        assert_eq!(old_rt.task_id, 191);
+        assert_eq!(old_rt.next_poll_at, 123_456);
+    }
+
+    // CBOR: v0.6.1 (field absent), current (omitted when None), and bare bool (v0.6.2 tag) all decode cleanly.
+    let cbor_old = cbor_into_vec(&old_runtime).unwrap();
+    let rt_from_old: LogRuntime = cbor_from_slice(&cbor_old).unwrap();
+    assert_eq!(rt_from_old.task_id, 191);
+    assert_eq!(rt_from_old.payout_mined, None);
+
+    let cbor_default = cbor_into_vec(&rt_from_old).unwrap();
+    assert!(
+        !cbor_default
+            .windows(b"payout_mined".len())
+            .any(|w| w == b"payout_mined")
+    );
+    let rt_back_old: LogRuntimeV061 = cbor_from_slice(&cbor_default).unwrap();
+    assert_eq!(rt_back_old.task_id, 191);
+
+    #[derive(Serialize)]
+    struct LogRuntimeBool {
+        task_id: u64,
+        ledger: Option<Principal>,
+        payout_attempt: Option<u64>,
+        payout_resolution: Option<PayoutResolution>,
+        next_poll_at: u64,
+        poll_attempts: u32,
+        error_chain: Option<BridgeTarget>,
+        payout_mined: bool,
+    }
+    for flag in [false, true] {
+        let bytes = cbor_into_vec(&LogRuntimeBool {
+            task_id: 191,
+            ledger: None,
+            payout_attempt: None,
+            payout_resolution: None,
+            next_poll_at: 0,
+            poll_attempts: 0,
+            error_chain: None,
+            payout_mined: flag,
+        })
+        .unwrap();
+        let rt_from_bool: LogRuntime = cbor_from_slice(&bytes).unwrap();
+        assert_eq!(rt_from_bool.payout_mined, Some(flag));
+    }
 }
 
 fn principal(bytes: &[u8]) -> Principal {

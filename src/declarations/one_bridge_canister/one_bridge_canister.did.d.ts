@@ -2,6 +2,10 @@ import type { Principal } from '@icp-sdk/core/principal';
 import type { ActorMethod } from '@icp-sdk/core/agent';
 import type { IDL } from '@icp-sdk/core/candid';
 
+/**
+ * [Account](https://github.com/dfinity/ICRC-1/blob/main/standards/ICRC-3/README.md#value)
+ * representation of ledgers supporting the ICRC-1 standard.
+ */
 export interface Account {
   'owner' : Principal,
   'subaccount' : [] | [Uint8Array | number[]],
@@ -10,6 +14,10 @@ export interface BridgeLog {
   'id' : [] | [bigint],
   'to' : BridgeTarget,
   'fee' : bigint,
+  /**
+   * When the payout was first attempted, in ms, or 0. The ledger dedup key
+   * of an ICP payout is built from it, so every attempt shares it.
+   */
   'payout_started_at' : bigint,
   'to_tx' : [] | [BridgeTx],
   'from_meta' : [] | [TxMeta],
@@ -20,6 +28,11 @@ export interface BridgeLog {
   'from_tx' : BridgeTx,
   'created_at' : bigint,
   'error' : [] | [string],
+  /**
+   * The error is the task's own and will not clear by itself: an
+   * administrator has to retry or close the task. It blocks nothing else
+   * meanwhile.
+   */
   'stuck' : boolean,
   'icp_amount' : bigint,
   'runtime' : [] | [LogRuntime],
@@ -53,6 +66,10 @@ export interface InitArgs {
   'min_threshold_to_bridge' : bigint,
   'token_symbol' : string,
   'governance_canister' : [] | [Principal],
+  /**
+   * Gas limit of the token's ERC-20 `transfer`; omitted, a limit that fits
+   * a plain OpenZeppelin token is used.
+   */
   'erc20_gas_limit' : [] | [bigint],
   'token_bridge_fee' : bigint,
   'key_name' : string,
@@ -68,7 +85,11 @@ export interface LogRuntime {
   'payout_attempt' : [] | [bigint],
   'payout_resolution' : [] | [PayoutResolution],
   'ledger' : [] | [Principal],
-  'payout_mined' : boolean,
+  /**
+   * EVM: the payout is in a block. Its nonce is spent, so it no longer
+   * holds the chain's reservation while it waits to finalize.
+   */
+  'payout_mined' : [] | [boolean],
   'error_chain' : [] | [BridgeTarget],
 }
 export interface OperationInfo {
@@ -145,6 +166,9 @@ export type Result_9 = { 'Ok' : Array<OperationInfo> } |
   { 'Err' : string };
 export interface SolValidity {
   'blockhash' : string,
+  /**
+   * Diagnostic only. Expiry is established for the actual blockhash.
+   */
   'last_valid_block_height' : bigint,
   'context_slot' : bigint,
 }
@@ -190,6 +214,9 @@ export interface StateRuntimeInfo {
   'unresolved_operations' : bigint,
   'svm_mint_verified' : boolean,
 }
+/**
+ * The arguments for the [ICRC-1 `transfer`](https://github.com/dfinity/ICRC-1/blob/main/standards/ICRC-1/README.md#icrc1_transfer-) endpoint.
+ */
 export interface TransferArg {
   'to' : Account,
   'fee' : [] | [bigint],
@@ -198,6 +225,11 @@ export interface TransferArg {
   'created_at_time' : [] | [bigint],
   'amount' : bigint,
 }
+/**
+ * The arguments for the
+ * [ICRC-2 `transfer_from`](https://github.com/dfinity/ICRC-1/blob/main/standards/ICRC-2/README.md#icrc2_transfer_from)
+ * endpoint.
+ */
 export interface TransferFromArgs {
   'to' : Account,
   'fee' : [] | [bigint],
@@ -207,9 +239,30 @@ export interface TransferFromArgs {
   'created_at_time' : [] | [bigint],
   'amount' : bigint,
 }
-export type TxDeadline = { 'Nonce' : bigint } |
-  { 'BlockHeight' : bigint };
+/**
+ * The point past which a transaction can never be included any more.
+ */
+export type TxDeadline = {
+    /**
+     * EVM: the nonce it spends. Once the sender's nonce has moved past it
+     * without it being mined, another transaction took its place.
+     */
+    'Nonce' : bigint
+  } |
+  {
+    /**
+     * Solana: the last block height its blockhash is valid at.
+     */
+    'BlockHeight' : bigint
+  };
+/**
+ * What a round needs to know about a transaction besides its hash: how to
+ * tell that it is dead, and how to broadcast it again while it is not.
+ */
 export interface TxMeta {
+  /**
+   * The signed transaction, kept while it is unconfirmed.
+   */
   'raw' : [] | [Uint8Array | number[]],
   'svm_validity' : [] | [SolValidity],
   'deadline' : TxDeadline,
@@ -229,11 +282,29 @@ export interface _SERVICE {
   'admin_add_bridges' : ActorMethod<[Array<Principal>], Result>,
   'admin_add_evm_contract' : ActorMethod<[string, bigint, string], Result>,
   'admin_add_svm_contract' : ActorMethod<[string], Result>,
+  /**
+   * Removes a stuck bridging task from the pending queue and archives it with its
+   * error preserved, unblocking the chains it references.
+   * 
+   * The task is recorded as not bridged: the amount and the fee are left out of
+   * the totals, and settling with the user is up to the administrator — prefer
+   * `admin_retry_bridging_task` with a refund target. A task whose payout is
+   * broadcast but not confirmed is refused unless `force` is set.
+   */
   'admin_close_bridging_task' : ActorMethod<
     [BridgeTx, [] | [boolean]],
     Result_1
   >,
+  /**
+   * Withdraws collected fees under the existing ICP-origin income ceiling.
+   * Ledger transfer fees are paid directly by the bridge account.
+   */
   'admin_collect_fees' : ActorMethod<[Principal, bigint], Result_2>,
+  /**
+   * Fetches whichever of the subnet master keys the canister is still
+   * missing, and returns the bridge's EVM and Solana addresses. Bridging that
+   * needs a missing key is refused until it is there.
+   */
   'admin_init_public_keys' : ActorMethod<[], Result_3>,
   'admin_operations' : ActorMethod<
     [Principal, number, [] | [bigint]],
@@ -245,20 +316,55 @@ export interface _SERVICE {
     [BridgeTx, bigint, Resolution, string],
     Result
   >,
+  /**
+   * Explicit governance attestation after external accounting. This is not an
+   * automatic proof that an unknown payment failed. The current revision and the
+   * evidence must identify the exact intent; ordinary retry never performs this.
+   */
   'admin_resolve_operation' : ActorMethod<
     [bigint, bigint, Resolution, string],
     Result
   >,
+  /**
+   * Resets the error circuit breaker and re-arms the finalization timer chain.
+   * 
+   * Once `error_rounds` reaches its limit, new tasks are refused and the rounds
+   * slow to an hourly cooldown that lifts the pause by itself after a clean
+   * round. Use this to lift it right away once the cause has been dealt with.
+   */
   'admin_restart_bridging' : ActorMethod<[], Result_4>,
+  /**
+   * Drops the outgoing transaction and the error of a stuck bridging task so
+   * the next finalization round pays it out afresh, optionally somewhere else.
+   * 
+   * `to` and `to_addr` replace the task's target: a corrected address, the
+   * user's own address on the same chain (`to_addr = null`), or the chain the
+   * deposit came from — a refund. They are vetted like a `bridge()` call's.
+   * 
+   * Only use this after verifying on chain that the recorded outgoing
+   * transaction moved no funds (an EVM transaction that reverted, or a Solana
+   * transaction whose blockhash expired without landing). Retrying a payout that
+   * did go through pays the recipient twice.
+   */
   'admin_retry_bridging_task' : ActorMethod<
     [BridgeTx, [] | [BridgeTarget], [] | [string]],
     Result_1
   >,
   'admin_set_evm_fee_limits' : ActorMethod<[string, EvmFeeLimits], Result>,
+  /**
+   * Sets the RPC providers of an EVM chain and when a transaction on it counts
+   * as final: after `max_confirmations` blocks, or, when it is `0`, once the
+   * chain's own `finalized` block tag has passed it. The tag is the safer
+   * choice on every chain that supports it.
+   */
   'admin_set_evm_providers' : ActorMethod<
     [string, bigint, Array<string>],
     Result
   >,
+  /**
+   * These URLs are intentionally published for browser balance reads. Use only
+   * anonymous official endpoints; private core RPC URLs remain separate.
+   */
   'admin_set_public_providers' : ActorMethod<[string, Array<string>], Result>,
   'admin_set_resource_limits' : ActorMethod<[ResourceLimits], Result>,
   'admin_set_svm_providers' : ActorMethod<[Array<string>], Result>,
@@ -280,9 +386,15 @@ export interface _SERVICE {
   'my_operations' : ActorMethod<[number, [] | [bigint]], Result_9>,
   'my_pending_logs' : ActorMethod<[], Result_7>,
   'my_pending_logs_page' : ActorMethod<[number, [] | [bigint]], Result_7>,
+  /**
+   * The oldest pending tasks, at most `PENDING_LOGS_LIMIT` of them.
+   */
   'pending_logs' : ActorMethod<[], Result_7>,
   'pending_logs_page' : ActorMethod<[number, [] | [bigint]], Result_7>,
   'recheck_task' : ActorMethod<[BridgeTx], Result>,
+  /**
+   * Deprecated: the same as `resume_operation`, kept for older clients.
+   */
   'resume_deposit' : ActorMethod<[bigint], Result_2>,
   'resume_operation' : ActorMethod<[bigint], Result_2>,
   'sol_transfer_tx' : ActorMethod<[string, bigint], Result_5>,

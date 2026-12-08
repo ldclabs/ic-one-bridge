@@ -161,7 +161,7 @@ function log(id, archived = false) {
         payout_attempt: [],
         payout_resolution: [],
         ledger: [token],
-        payout_mined: false,
+        payout_mined: [],
         error_chain: []
       }
     ]

@@ -983,7 +983,7 @@ pub fn retry_pending_task(
     task.to_meta = None;
     task.payout_attempt = None;
     task.payout_resolution = None;
-    task.payout_mined = false;
+    task.payout_mined = None;
     task.error = None;
     task.error_chain = None;
     task.stuck = false;
@@ -1088,12 +1088,14 @@ pub(super) fn apply_payout_resolution(id: u64, task_id: u64, resolution: &Resolu
             Resolution::Completed(tx) => {
                 task.to_tx = Some(tx.clone());
                 task.payout_resolution = Some(PayoutResolution::Completed);
+                task.payout_mined = None;
                 task.stuck = false;
                 task.error = None;
                 task.error_chain = None;
             }
             Resolution::NotExecuted => {
                 task.payout_resolution = Some(PayoutResolution::Failed);
+                task.payout_mined = None;
                 task.stuck = true;
                 task.error =
                     Some("payout reconciled as unexecuted; retry or redirect the task".into());
@@ -1308,6 +1310,9 @@ fn payout_operation(task: &mut BridgeLog, run_generation: u64) -> Result<Option<
 
 fn payout_fault(task: &BridgeLog, error: String) -> TaskFault {
     if let Some(error) = pending::reconciliation_error(task) {
+        return TaskFault::Stuck(error);
+    }
+    if task.payout_resolution.is_some() {
         return TaskFault::Stuck(error);
     }
     let id = task

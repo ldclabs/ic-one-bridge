@@ -168,3 +168,119 @@ test('mint verification pauses SPL transfers without blocking a native SOL withd
   )
   assert.equal(readinessReason(waitingMint, ['SOL'], false, true), null)
 })
+
+test('generated Candid declarations preserve runtime when decoding v0.6.1 BridgeLog responses', async () => {
+  const { IDL } = await import('@icp-sdk/core/candid')
+  const { Principal } = await import('@icp-sdk/core/principal')
+  const { idlFactory } = await import(
+    '../src/declarations/one_bridge_canister/one_bridge_canister.did.js'
+  )
+  const BridgeTargetV061 = IDL.Variant({
+    Evm: IDL.Text,
+    Icp: IDL.Null,
+    Sol: IDL.Null
+  })
+  const BridgeTxV061 = IDL.Variant({
+    Evm: IDL.Tuple(IDL.Bool, IDL.Vec(IDL.Nat8)),
+    Icp: IDL.Tuple(IDL.Bool, IDL.Nat64),
+    Sol: IDL.Tuple(IDL.Bool, IDL.Vec(IDL.Nat8))
+  })
+  const TxDeadlineV061 = IDL.Variant({
+    Nonce: IDL.Nat64,
+    BlockHeight: IDL.Nat64
+  })
+  const SolValidityV061 = IDL.Record({
+    blockhash: IDL.Text,
+    last_valid_block_height: IDL.Nat64
+  })
+  const TxMetaV061 = IDL.Record({
+    raw: IDL.Opt(IDL.Vec(IDL.Nat8)),
+    deadline: TxDeadlineV061,
+    svm_validity: IDL.Opt(SolValidityV061)
+  })
+  const PayoutResolutionV061 = IDL.Variant({
+    Failed: IDL.Null,
+    Completed: IDL.Null,
+    Incomplete: IDL.Null,
+    Expired: IDL.Null
+  })
+  const LogRuntimeV061 = IDL.Record({
+    next_poll_at: IDL.Nat64,
+    task_id: IDL.Nat64,
+    poll_attempts: IDL.Nat32,
+    payout_attempt: IDL.Opt(IDL.Nat64),
+    payout_resolution: IDL.Opt(PayoutResolutionV061),
+    ledger: IDL.Opt(IDL.Principal),
+    error_chain: IDL.Opt(BridgeTargetV061)
+  })
+  const BridgeLogV061 = IDL.Record({
+    id: IDL.Opt(IDL.Nat64),
+    to: BridgeTargetV061,
+    fee: IDL.Nat,
+    icp_amount: IDL.Nat,
+    from: BridgeTargetV061,
+    user: IDL.Principal,
+    created_at: IDL.Nat64,
+    error: IDL.Opt(IDL.Text),
+    to_tx: IDL.Opt(BridgeTxV061),
+    to_addr: IDL.Opt(IDL.Text),
+    stuck: IDL.Bool,
+    from_tx: BridgeTxV061,
+    from_meta: IDL.Opt(TxMetaV061),
+    finalized_at: IDL.Nat64,
+    payout_started_at: IDL.Nat64,
+    to_meta: IDL.Opt(TxMetaV061),
+    runtime: IDL.Opt(LogRuntimeV061)
+  })
+  const ResultV061 = IDL.Variant({
+    Ok: IDL.Vec(BridgeLogV061),
+    Err: IDL.Text
+  })
+  const encoded = IDL.encode(
+    [ResultV061],
+    [
+      {
+        Ok: [
+          {
+            id: [],
+            to: { Evm: 'BNB' },
+            fee: 100n,
+            icp_amount: 1000n,
+            from: { Icp: null },
+            user: Principal.anonymous(),
+            created_at: 1n,
+            error: [],
+            to_tx: [],
+            to_addr: [],
+            stuck: false,
+            from_tx: { Icp: [true, 42n] },
+            from_meta: [],
+            finalized_at: 0n,
+            payout_started_at: 0n,
+            to_meta: [],
+            runtime: [
+              {
+                task_id: 191n,
+                poll_attempts: 2,
+                next_poll_at: 999n,
+                payout_attempt: [192n],
+                payout_resolution: [{ Completed: null }],
+                ledger: [Principal.anonymous()],
+                error_chain: []
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  )
+  const svc = idlFactory({ IDL })
+  const pendingLogs = svc._fields.find(([name]) => name === 'pending_logs')![1]
+  const [decoded] = IDL.decode(pendingLogs.retTypes, encoded) as [
+    { Ok: Array<{ runtime: Array<{ task_id: bigint; next_poll_at: bigint; payout_mined: [] | [boolean] }> }> }
+  ]
+  assert.equal(decoded.Ok[0].runtime.length, 1)
+  assert.equal(decoded.Ok[0].runtime[0].task_id, 191n)
+  assert.equal(decoded.Ok[0].runtime[0].next_poll_at, 999n)
+  assert.deepEqual(decoded.Ok[0].runtime[0].payout_mined, [])
+})

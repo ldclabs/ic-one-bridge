@@ -522,7 +522,7 @@ fn claim_pending_payout(
     task.to_tx = Some(candidate.tx.clone());
     task.to_meta = Some(candidate.meta.clone());
     task.payout_resolution = None;
-    task.payout_mined = false;
+    task.payout_mined = None;
     if task.payout_started_at == 0 {
         task.payout_started_at = now;
     }
@@ -638,10 +638,11 @@ impl FinalizeContext {
 
 /// How far a task has got, used to tell a round that advanced something from one
 /// that only re-polled the same unchanged transactions.
-fn task_progress(log: &BridgeLog) -> (bool, bool, bool) {
+fn task_progress(log: &BridgeLog) -> (bool, bool, bool, bool) {
     (
         log.from_tx.is_finalized(),
         log.to_tx.is_some(),
+        log.is_payout_mined(),
         log.to_tx.as_ref().is_some_and(|tx| tx.is_finalized()),
     )
 }

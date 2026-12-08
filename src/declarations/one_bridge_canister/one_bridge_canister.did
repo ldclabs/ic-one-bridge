@@ -71,7 +71,7 @@ type LogRuntime = record {
   ledger : opt principal;
   // EVM: the payout is in a block. Its nonce is spent, so it no longer
   // holds the chain's reservation while it waits to finalize.
-  payout_mined : bool;
+  payout_mined : opt bool;
   error_chain : opt BridgeTarget;
 };
 type OperationInfo = record {
