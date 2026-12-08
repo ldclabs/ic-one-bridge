@@ -399,19 +399,33 @@ impl<H: HttpOutcall> EvmClient<H> {
         let batches = json_rpc_batch_two(&self.outcall, &self.providers, &calls).await?;
         let mut out = Vec::with_capacity(tx_hashes.len());
         for i in 0..tx_hashes.len() {
-            let decode = |res: &Result<Value, String>| -> Result<Option<EvmReceipt>, String> {
-                let val = res.as_ref().map_err(Clone::clone)?;
-                serde_json::from_value::<Option<EvmReceipt>>(val.clone())
-                    .map(|r| r.map(EvmReceipt::canonical))
-                    .map_err(|e| format!("undecodable receipt: {e}"))
+            enum Decoded {
+                Ok(Option<EvmReceipt>),
+                Malformed(String),
+                RpcErr(String),
+            }
+            let decode = |res: &Result<Value, String>| -> Decoded {
+                let val = match res {
+                    Ok(v) => v,
+                    Err(e) => return Decoded::RpcErr(e.clone()),
+                };
+                match serde_json::from_value::<Option<EvmReceipt>>(val.clone()) {
+                    Ok(r) => Decoded::Ok(r.map(EvmReceipt::canonical)),
+                    Err(e) => Decoded::Malformed(format!("undecodable receipt: {e}")),
+                }
             };
             let result = match (decode(&batches[0][i]), decode(&batches[1][i])) {
-                (Ok(a), Ok(b)) if a == b => Ok(a),
-                (Ok(_), Ok(_)) if self.providers.len() > 2 => {
+                (Decoded::Ok(a), Decoded::Ok(b)) if a == b => Ok(a),
+                (Decoded::Ok(_), Decoded::Ok(_))
+                | (Decoded::Malformed(_), _)
+                | (_, Decoded::Malformed(_))
+                    if self.providers.len() > 2 =>
+                {
                     self.get_transaction_receipt(&tx_hashes[i]).await
                 }
-                (Ok(_), Ok(_)) => Ok(None),
-                (Err(err), _) | (_, Err(err)) => Err(err),
+                (Decoded::Ok(_), Decoded::Ok(_)) => Ok(None),
+                (Decoded::Malformed(err) | Decoded::RpcErr(err), _)
+                | (_, Decoded::Malformed(err) | Decoded::RpcErr(err)) => Err(err),
             };
             out.push(result);
         }
@@ -1561,5 +1575,34 @@ mod tests {
 
         assert_eq!(receipt.block_number(), None);
         assert!(receipt.succeeded());
+    }
+
+    #[test]
+    fn batch_get_receipts_fails_over_to_third_provider_on_malformed_result() {
+        crate::outcall::clear_method_cache();
+        let h1 = TxHash::from([0x11; 32]);
+        let h2 = TxHash::from([0x22; 32]);
+        let ok_rec = receipt_json("0x1");
+        let mock = MockHttpOutcall::new(vec![
+            // Provider 0: h1 valid, h2 malformed JSON string.
+            success_response(json!([
+                {"jsonrpc": "2.0", "id": 1, "result": ok_rec.clone()},
+                {"jsonrpc": "2.0", "id": 2, "result": "not-a-receipt"}
+            ])),
+            // Provider 1: both valid.
+            success_response(json!([
+                {"jsonrpc": "2.0", "id": 1, "result": ok_rec.clone()},
+                {"jsonrpc": "2.0", "id": 2, "result": ok_rec.clone()}
+            ])),
+            // Single-call 2-of-N fallback for h2 across providers 0, 1, 2:
+            result(json!("not-a-receipt")),
+            result(ok_rec.clone()),
+            result(ok_rec),
+        ]);
+        let res = futures::executor::block_on(client(&mock, 3).batch_get_receipts(&[h1, h2]))
+            .expect("batch outer ok");
+        assert_eq!(res.len(), 2);
+        assert!(res[0].as_ref().unwrap().is_some());
+        assert!(res[1].as_ref().unwrap().is_some());
     }
 }

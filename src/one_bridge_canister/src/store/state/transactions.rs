@@ -55,6 +55,42 @@ fn signing_run_current(funding: Funding) -> Result<(), String> {
     Ok(())
 }
 
+fn bump_replacement_fee(value: u128) -> Result<u128, String> {
+    value
+        .checked_add(value.div_ceil(5))
+        .ok_or_else(|| "replacement fee overflow".to_string())
+}
+
+/// Drops raw signed bytes once two providers report the router approval nonce
+/// mined (`on_chain_nonce > n`), and prunes the entry once four further nonces
+/// have elapsed (finalized EVM payouts also clear it immediately).
+fn prune_mined_router_approval(chain: &str, on_chain_nonce: u64) {
+    STATE.with_borrow_mut(|s| {
+        let Some(approval) = s.pending_router_approvals.get_mut(chain) else {
+            return;
+        };
+        if let TxDeadline::Nonce(n) = approval.transfer.meta.deadline
+            && on_chain_nonce > n
+        {
+            if on_chain_nonce >= n.saturating_add(4) {
+                s.pending_router_approvals.remove(chain);
+            } else {
+                approval.transfer.meta.raw = None;
+                approval.pending_signature = false;
+            }
+        }
+    });
+}
+
+fn ensure_svm_providers_configured() -> Result<(), String> {
+    STATE.with_borrow(|s| {
+        if crate::outcall::unique_ordered_providers(&s.svm_providers).len() < 2 {
+            return Err("2 independent HTTPS providers are required".into());
+        }
+        Ok(())
+    })
+}
+
 /// Attaches the nonce, the gas price and the signature to a planned
 /// transaction, refreshing the cached gas price when it has gone stale.
 async fn sign_evm_tx(
@@ -119,14 +155,19 @@ async fn sign_evm_tx(
     let token_contract = token_transfer.map(|_| to);
 
     // Deduplicate concurrent stale gas refreshes per chain so N simultaneous
-    // callers do not issue 4*N redundant gas outcalls.
-    let mut gas_is_fresh = gas_updated_at.saturating_add(120_000) >= now_ms;
+    // callers do not issue 4*N redundant gas outcalls. When an unmined router
+    // approval exists, always fetch a fresh quote so governance can bump gas
+    // without waiting out the 120s cache window.
+    let has_pending_approval = matches!(funding, Funding::RouterApproval { .. })
+        && STATE.with_borrow(|s| s.pending_router_approvals.contains_key(chain));
+    let mut gas_is_fresh =
+        !has_pending_approval && gas_updated_at.saturating_add(120_000) >= now_ms;
     let gas_lock = (!gas_is_fresh).then(|| evm_gas_lock(chain));
     let _gas_guard = if let Some(ref lock) = gas_lock {
         let guard = lock.lock().await;
         STATE.with_borrow(|s| {
             let (ts, gp, tip) = s.evm_latest_gas.get(chain).cloned().unwrap_or_default();
-            if ts.saturating_add(120_000) >= now_ms {
+            if !has_pending_approval && ts.saturating_add(120_000) >= now_ms {
                 gas_is_fresh = true;
                 if let Ok(bumped) = bump_priority_fee(tip)
                     && let Ok(max_fee) = calculate_max_fee_per_gas(gp, bumped)
@@ -159,30 +200,9 @@ async fn sign_evm_tx(
             !gas_is_fresh,
         )
         .await?;
-    let exclude_task = match funding {
-        Funding::Payout { task_id, .. } => Some(task_id),
-        _ => None,
-    };
-    if let Funding::RouterApproval { spender, amount } = funding {
-        let previous = STATE.with_borrow(|s| s.pending_router_approvals.get(chain).cloned());
-        if let Some(previous) = previous
-            && matches!(previous.transfer.meta.deadline, TxDeadline::Nonce(n) if n >= preflight.nonce)
-        {
-            if previous.spender == spender && previous.amount == amount {
-                return Ok(previous.transfer);
-            }
-            return Err(format!(
-                "{chain}: wait for the previous router approval to be mined"
-            ));
-        }
+    if bridge_sender {
+        prune_mined_router_approval(chain, preflight.nonce);
     }
-    tx.nonce = if bridge_sender {
-        let window = STATE.with_borrow(|s| s.chain_nonce_window(chain));
-        pending::next_evm_nonce(chain, preflight.nonce, window, exclude_task)?
-    } else {
-        preflight.nonce
-    };
-
     if let Some((gas_price, max_priority_fee_per_gas)) = preflight.gas_quote {
         tx.max_priority_fee_per_gas = bump_priority_fee(max_priority_fee_per_gas)?;
         tx.max_fee_per_gas = calculate_max_fee_per_gas(gas_price, tx.max_priority_fee_per_gas)?;
@@ -201,6 +221,60 @@ async fn sign_evm_tx(
         });
     }
     drop(_gas_guard);
+
+    let exclude_task = match funding {
+        Funding::Payout { task_id, .. } => Some(task_id),
+        _ => None,
+    };
+    let mut replacing_approval_nonce = None;
+    let mut prior_approval = None;
+    if let Funding::RouterApproval { spender, amount } = funding {
+        let previous = STATE.with_borrow(|s| s.pending_router_approvals.get(chain).cloned());
+        if let Some(previous) = previous {
+            if let TxDeadline::Nonce(n) = previous.transfer.meta.deadline
+                && n >= preflight.nonce
+            {
+                let same_intent = previous.spender == spender && previous.amount == amount;
+                let gas_rose = previous.max_fee_per_gas == 0
+                    || tx.max_fee_per_gas > previous.max_fee_per_gas
+                    || tx.max_priority_fee_per_gas > previous.max_priority_fee_per_gas;
+                if !previous.pending_signature
+                    && same_intent
+                    && !gas_rose
+                    && previous.transfer.meta.raw.is_some()
+                {
+                    return Ok(previous.transfer);
+                }
+                if (same_intent && (previous.pending_signature || gas_rose)) || amount == 0 {
+                    // Safe same-nonce EIP-1559 replacement (+20% floor) to unblock a
+                    // stuck, underpriced, or ambiguous approval without stalling payouts.
+                    let min_tip = bump_replacement_fee(previous.max_priority_fee_per_gas)?;
+                    let min_fee = bump_replacement_fee(previous.max_fee_per_gas)?;
+                    tx.max_priority_fee_per_gas = tx.max_priority_fee_per_gas.max(min_tip);
+                    tx.max_fee_per_gas = tx
+                        .max_fee_per_gas
+                        .max(min_fee)
+                        .max(tx.max_priority_fee_per_gas);
+                    replacing_approval_nonce = Some(n);
+                    prior_approval = Some(previous);
+                } else {
+                    return Err(format!(
+                        "{chain}: wait for the previous router approval at nonce {n} to be mined (retry with the same amount to rebroadcast or speed up, or 0 to replace)"
+                    ));
+                }
+            } else {
+                prior_approval = Some(previous);
+            }
+        }
+    }
+    tx.nonce = if let Some(n) = replacing_approval_nonce {
+        n
+    } else if bridge_sender {
+        let window = STATE.with_borrow(|s| s.chain_nonce_window(chain));
+        pending::next_evm_nonce(chain, preflight.nonce, window, exclude_task)?
+    } else {
+        preflight.nonce
+    };
 
     if let Some(balance) = preflight.balance {
         check_evm_funds(
@@ -246,8 +320,32 @@ async fn sign_evm_tx(
         }
         return Err(err);
     }
-    // Payouts now own their nonce in the durable journal. Approvals hold the
-    // lock until their signed transaction has been saved for rebroadcast.
+    // Persist a placeholder reservation before crossing the ECDSA await so an
+    // ambiguous signing reply or callback trap never drops a router approval nonce.
+    if let Funding::RouterApproval { spender, amount } = funding {
+        STATE.with_borrow_mut(|s| {
+            s.pending_router_approvals.insert(
+                chain.into(),
+                model::PendingRouterApproval {
+                    spender,
+                    amount,
+                    transfer: SignedTransfer {
+                        tx: BridgeTx::Evm(false, [0; 32].into()),
+                        meta: TxMeta {
+                            deadline: TxDeadline::Nonce(tx.nonce),
+                            raw: None,
+                            svm_validity: None,
+                        },
+                    },
+                    pending_signature: true,
+                    max_fee_per_gas: tx.max_fee_per_gas,
+                    max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+                },
+            );
+        });
+    }
+    // Payouts now own their nonce in the durable journal; approvals own their
+    // nonce in `pending_router_approvals` and still hold the lock until saved.
     if is_payout {
         drop(nonce_lock_guard);
     }
@@ -260,6 +358,16 @@ async fn sign_evm_tx(
     .map_err(|e| {
         if is_payout && !e.ambiguous {
             budget::refund_gas(chain, cost, reserved_at);
+        }
+        if matches!(funding, Funding::RouterApproval { .. }) && !e.ambiguous {
+            STATE.with_borrow_mut(|s| match prior_approval.take() {
+                Some(prev) => {
+                    s.pending_router_approvals.insert(chain.into(), prev);
+                }
+                None => {
+                    s.pending_router_approvals.remove(chain);
+                }
+            });
         }
         if let Some(id) = operation {
             journal::failed(id, e.message.clone(), e.ambiguous, false);
@@ -301,6 +409,9 @@ async fn sign_evm_tx(
                     spender,
                     amount,
                     transfer: transfer.clone(),
+                    pending_signature: false,
+                    max_fee_per_gas: signed.tx().max_fee_per_gas,
+                    max_priority_fee_per_gas: signed.tx().max_priority_fee_per_gas,
                 },
             );
         });
@@ -502,6 +613,7 @@ pub async fn build_evm_batch_payout_tx(
     let preflight = client
         .batch_preflight(&from_addr, None, false, !gas_is_fresh)
         .await?;
+    prune_mined_router_approval(chain, preflight.nonce);
     let window = STATE.with_borrow(|s| s.chain_nonce_window(chain));
     tx.nonce = pending::next_evm_nonce(chain, preflight.nonce, window, None)?;
 
@@ -694,6 +806,7 @@ pub async fn build_spl_transfer_tx(
 
     let client = svm_client();
     if funding == Funding::Verify {
+        ensure_svm_providers_configured()?;
         charge_wallet_transfer(*from).await?;
     }
     if !matches!(funding, Funding::Payout { .. }) {
@@ -958,6 +1071,7 @@ pub async fn build_sol_transfer_tx(
 
     let client = svm_client();
     if funding == Funding::Verify {
+        ensure_svm_providers_configured()?;
         charge_wallet_transfer(*from).await?;
     }
     if !matches!(funding, Funding::Payout { .. }) {

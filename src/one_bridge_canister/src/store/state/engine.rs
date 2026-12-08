@@ -1,5 +1,12 @@
 use super::*;
 
+struct TaskReport {
+    outcome: Box<TaskOutcome>,
+    baseline: (bool, bool, bool, bool),
+    mined_hint: Option<(u64, u64)>,
+    replicated_failure: bool,
+}
+
 pub(super) async fn finalize_bridging() {
     let started = now_ms();
     let available = STATE.with_borrow(|s| {
@@ -101,11 +108,6 @@ pub(super) async fn finalize_bridging() {
         EvmSignChain(Vec<BridgeLog>),
         Operation(u64),
     }
-    type TaskReport = (
-        Box<TaskOutcome>,
-        (bool, bool, bool, bool),
-        Option<(u64, u64)>,
-    );
     enum Done {
         Tasks(Vec<TaskReport>),
         Operation(u64, Result<BridgeTx, String>),
@@ -181,9 +183,14 @@ pub(super) async fn finalize_bridging() {
             match job {
                 Job::Task(task) => {
                     let baseline = task_progress(&task);
-                    let (outcome, mined_hint) =
+                    let (outcome, mined_hint, replicated_failure) =
                         process_task(*task, now_ms(), context, run_generation).await;
-                    Done::Tasks(vec![(Box::new(outcome), baseline, mined_hint)])
+                    Done::Tasks(vec![TaskReport {
+                        outcome: Box::new(outcome),
+                        baseline,
+                        mined_hint,
+                        replicated_failure,
+                    }])
                 }
                 Job::EvmSignChain(chain_tasks) => {
                     let mut reports = Vec::with_capacity(chain_tasks.len());
@@ -192,9 +199,14 @@ pub(super) async fn finalize_bridging() {
                             break;
                         }
                         let baseline = task_progress(&task);
-                        let (outcome, mined_hint) =
+                        let (outcome, mined_hint, replicated_failure) =
                             process_task(task, now_ms(), context.clone(), run_generation).await;
-                        reports.push((Box::new(outcome), baseline, mined_hint));
+                        reports.push(TaskReport {
+                            outcome: Box::new(outcome),
+                            baseline,
+                            mined_hint,
+                            replicated_failure,
+                        });
                     }
                     Done::Tasks(reports)
                 }
@@ -231,7 +243,13 @@ pub(super) async fn finalize_bridging() {
                 }
             }
             Done::Tasks(reports) => {
-                for (outcome, baseline, mined_hint) in reports {
+                for TaskReport {
+                    outcome,
+                    baseline,
+                    mined_hint,
+                    replicated_failure,
+                } in reports
+                {
                     let abandon = matches!(outcome.as_ref(), TaskOutcome::Abandoned(_));
                     let mut task = (*outcome).into_log();
                     let Some(live) = pending::get(task.task_id) else {
@@ -239,7 +257,7 @@ pub(super) async fn finalize_bridging() {
                     };
                     task.payout_attempt = task.payout_attempt.or(live.payout_attempt);
                     task.ledger = task.ledger.or(live.ledger);
-                    conclude_payout_attempt(&mut task);
+                    conclude_payout_attempt(&mut task, replicated_failure);
 
                     if task.has_transient_error() {
                         has_error = true;
@@ -360,17 +378,18 @@ async fn process_sol_batch(
     now_ms: u64,
     context: FinalizeContext,
     run_generation: u64,
-) -> Vec<(
-    Box<TaskOutcome>,
-    (bool, bool, bool, bool),
-    Option<(u64, u64)>,
-)> {
+) -> Vec<TaskReport> {
     if STATE.with_borrow(|s| !s.svm_mint_verified) && initialization::is_running() {
         return batch
             .into_iter()
             .map(|t| {
-                let b = task_progress(&t);
-                (Box::new(TaskOutcome::Retained(t)), b, None)
+                let baseline = task_progress(&t);
+                TaskReport {
+                    outcome: Box::new(TaskOutcome::Retained(t)),
+                    baseline,
+                    mined_hint: None,
+                    replicated_failure: false,
+                }
             })
             .collect();
     }
@@ -404,12 +423,17 @@ async fn process_sol_batch(
                         apply_fault(&mut task, BridgeTarget::Sol, fault, now_ms);
                     }
                 }
-                reports.push((Box::new(TaskOutcome::Retained(task)), baseline, None));
+                reports.push(TaskReport {
+                    outcome: Box::new(TaskOutcome::Retained(task)),
+                    baseline,
+                    mined_hint: None,
+                    replicated_failure: false,
+                });
             }
             if any_claimed && let Err(err) = broadcast_raw(&BridgeTarget::Sol, &signed.meta).await {
                 let msg = format!("SOL: {err}");
-                for (outcome, _, _) in &mut reports {
-                    if let TaskOutcome::Retained(task) = outcome.as_mut()
+                for report in &mut reports {
+                    if let TaskOutcome::Retained(task) = report.outcome.as_mut()
                         && task.error.is_none()
                     {
                         let fault = payout_fault(task, msg.clone());
@@ -419,9 +443,14 @@ async fn process_sol_batch(
             }
             for task in tail {
                 let baseline = task_progress(&task);
-                let (outcome, hint) =
+                let (outcome, mined_hint, replicated_failure) =
                     process_task(task, now_ms, context.clone(), run_generation).await;
-                reports.push((Box::new(outcome), baseline, hint));
+                reports.push(TaskReport {
+                    outcome: Box::new(outcome),
+                    baseline,
+                    mined_hint,
+                    replicated_failure,
+                });
             }
             reports
         }
@@ -434,9 +463,14 @@ async fn process_sol_batch(
                 for task in batch {
                     mark_batch_fallback(task.task_id);
                     let baseline = task_progress(&task);
-                    let (outcome, hint) =
+                    let (outcome, mined_hint, replicated_failure) =
                         process_task(task, now_ms, context.clone(), run_generation).await;
-                    reports.push((Box::new(outcome), baseline, hint));
+                    reports.push(TaskReport {
+                        outcome: Box::new(outcome),
+                        baseline,
+                        mined_hint,
+                        replicated_failure,
+                    });
                 }
                 return reports;
             }
@@ -447,7 +481,12 @@ async fn process_sol_batch(
                 .map(|(mut task, baseline)| {
                     let fault = payout_fault(&task, msg.clone());
                     apply_fault(&mut task, BridgeTarget::Sol, fault, now_ms);
-                    (Box::new(TaskOutcome::Retained(task)), baseline, None)
+                    TaskReport {
+                        outcome: Box::new(TaskOutcome::Retained(task)),
+                        baseline,
+                        mined_hint: None,
+                        replicated_failure: false,
+                    }
                 })
                 .collect()
         }
@@ -461,11 +500,7 @@ async fn process_evm_batch(
     now_ms: u64,
     context: FinalizeContext,
     run_generation: u64,
-) -> Vec<(
-    Box<TaskOutcome>,
-    (bool, bool, bool, bool),
-    Option<(u64, u64)>,
-)> {
+) -> Vec<TaskReport> {
     let target = BridgeTarget::Evm(chain.to_string());
     let baselines: Vec<_> = batch.iter().map(task_progress).collect();
     match transactions::build_evm_batch_payout_tx(chain, router, &mut batch, now_ms, run_generation)
@@ -497,12 +532,17 @@ async fn process_evm_batch(
                         apply_fault(&mut task, target.clone(), fault, now_ms);
                     }
                 }
-                reports.push((Box::new(TaskOutcome::Retained(task)), baseline, None));
+                reports.push(TaskReport {
+                    outcome: Box::new(TaskOutcome::Retained(task)),
+                    baseline,
+                    mined_hint: None,
+                    replicated_failure: false,
+                });
             }
             if any_claimed && let Err(err) = broadcast_raw(&target, &signed.meta).await {
                 let msg = format!("{chain}: {err}");
-                for (outcome, _, _) in &mut reports {
-                    if let TaskOutcome::Retained(task) = outcome.as_mut()
+                for report in &mut reports {
+                    if let TaskOutcome::Retained(task) = report.outcome.as_mut()
                         && task.error.is_none()
                     {
                         let fault = payout_fault(task, msg.clone());
@@ -518,9 +558,14 @@ async fn process_evm_batch(
                 let mut reports = Vec::with_capacity(batch.len());
                 for task in batch {
                     let baseline = task_progress(&task);
-                    let (outcome, hint) =
+                    let (outcome, mined_hint, replicated_failure) =
                         process_task(task, now_ms, context.clone(), run_generation).await;
-                    reports.push((Box::new(outcome), baseline, hint));
+                    reports.push(TaskReport {
+                        outcome: Box::new(outcome),
+                        baseline,
+                        mined_hint,
+                        replicated_failure,
+                    });
                 }
                 return reports;
             }
@@ -531,7 +576,12 @@ async fn process_evm_batch(
                 .map(|(mut task, baseline)| {
                     let fault = payout_fault(&task, msg.clone());
                     apply_fault(&mut task, target.clone(), fault, now_ms);
-                    (Box::new(TaskOutcome::Retained(task)), baseline, None)
+                    TaskReport {
+                        outcome: Box::new(TaskOutcome::Retained(task)),
+                        baseline,
+                        mined_hint: None,
+                        replicated_failure: false,
+                    }
                 })
                 .collect()
         }
@@ -564,7 +614,7 @@ fn apply_fault(task: &mut BridgeLog, chain: BridgeTarget, fault: TaskFault, now_
 /// Settles the journal of a payout attempt the round reached a verdict on.
 /// An attempt that can never land, or whose signature the signer refused,
 /// is closed and forgotten, and the task pays afresh.
-fn conclude_payout_attempt(task: &mut BridgeLog) {
+fn conclude_payout_attempt(task: &mut BridgeLog, replicated_failure: bool) {
     let Some(id) = task.payout_attempt else {
         return;
     };
@@ -606,12 +656,17 @@ fn conclude_payout_attempt(task: &mut BridgeLog) {
         Some(PayoutResolution::Failed) => {
             journal::failed(id, task.error.clone().unwrap_or_default(), false, false);
             journal::handled(id);
-            if entry.batch_payout
+            if replicated_failure
+                && entry.batch_payout
                 && matches!(entry.phase, journal::Phase::Signed)
                 && task.payout_in_flight()
             {
-                // An on-chain revert is atomic. Retire the shared transaction, then
-                // retry each leg on its own so one invalid recipient cannot block the rest.
+                // An on-chain revert verified via replicated subnet consensus is
+                // atomic. Retire the shared transaction and retry each leg singly
+                // so one invalid recipient cannot block the rest. When consensus
+                // verification is disabled (`replicate_dead_payout_check = false`),
+                // keep the task stuck for manual review to prevent single-replica
+                // double-spend spoofing.
                 mark_batch_fallback(task.task_id);
                 task.to_tx = None;
                 task.to_meta = None;
@@ -641,8 +696,9 @@ async fn process_task(
     now_ms: u64,
     context: FinalizeContext,
     run_generation: u64,
-) -> (TaskOutcome, Option<(u64, u64)>) {
+) -> (TaskOutcome, Option<(u64, u64)>, bool) {
     let mut mined_hint = None;
+    let mut replicated_failure = false;
     let rt = async {
         ensure_task_reconciled(&task)
             .map_err(|error| (task.from.clone(), TaskFault::Stuck(error)))?;
@@ -670,9 +726,16 @@ async fn process_task(
             }
         }
         let to = task.to.clone();
-        settle_payout(&mut task, &context, now_ms, run_generation, &mut mined_hint)
-            .await
-            .map_err(|e| (to, e))
+        settle_payout(
+            &mut task,
+            &context,
+            now_ms,
+            run_generation,
+            &mut mined_hint,
+            &mut replicated_failure,
+        )
+        .await
+        .map_err(|e| (to, e))
     }
     .await;
 
@@ -705,7 +768,7 @@ async fn process_task(
                 ));
                 task.error_chain = Some(chain);
                 task.stuck = true;
-                return (TaskOutcome::Retained(task), mined_hint);
+                return (TaskOutcome::Retained(task), mined_hint, replicated_failure);
             }
 
             task.error = Some(crate::outcall::public_error(&err, &[]));
@@ -716,7 +779,7 @@ async fn process_task(
             TaskOutcome::Abandoned(task)
         }
     };
-    (outcome, mined_hint)
+    (outcome, mined_hint, replicated_failure)
 }
 
 /// Advances the incoming side of a task and tells whether its deposit is
@@ -767,7 +830,7 @@ async fn settle_deposit(
                     }
                     Ok(false)
                 }
-                TxStatus::Failed(reason) | TxStatus::Dead(reason) => {
+                TxStatus::Failed { reason, .. } | TxStatus::Dead(reason) => {
                     Err(TaskFault::Abandon(format!(
                         "{chain}: incoming transaction {tx_hash} {reason}, nothing was received"
                     )))
@@ -800,9 +863,11 @@ async fn settle_deposit(
                     }
                     Ok(false)
                 }
-                TxStatus::Failed(reason) | TxStatus::Dead(reason) => Err(TaskFault::Abandon(
-                    format!("SOL: incoming transaction {reason}, nothing was received"),
-                )),
+                TxStatus::Failed { reason, .. } | TxStatus::Dead(reason) => {
+                    Err(TaskFault::Abandon(format!(
+                        "SOL: incoming transaction {reason}, nothing was received"
+                    )))
+                }
             }
         }
         _ => Ok(true),
@@ -907,6 +972,7 @@ async fn settle_payout(
     now_ms: u64,
     run_generation: u64,
     mined_hint: &mut Option<(u64, u64)>,
+    replicated_failure: &mut bool,
 ) -> Result<(), TaskFault> {
     let replicate_dead = STATE.with_borrow(|s| s.security_config.replicate_dead_payout_check);
     match (task.to.clone(), task.to_tx.clone()) {
@@ -989,6 +1055,24 @@ async fn settle_payout(
             .map_err(|err| err.into_fault(&chain))?;
             match status {
                 TxStatus::Confirmed(receipt) => {
+                    if let Some(TxMeta {
+                        deadline: TxDeadline::Nonce(payout_nonce),
+                        ..
+                    }) = task.to_meta
+                    {
+                        // A finalized bridge payout strictly proves every earlier
+                        // bridge nonce (including any prior router approval) is final.
+                        STATE.with_borrow_mut(|s| {
+                            if let Some(approval) = s.pending_router_approvals.get(&chain)
+                                && matches!(
+                                    approval.transfer.meta.deadline,
+                                    TxDeadline::Nonce(n) if n < payout_nonce
+                                )
+                            {
+                                s.pending_router_approvals.remove(&chain);
+                            }
+                        });
+                    }
                     task.payout_resolution = Some(PayoutResolution::Incomplete);
                     task.payout_mined = None;
                     verify_evm_payout(&chain, task, &receipt)?;
@@ -1016,7 +1100,8 @@ async fn settle_payout(
                     }
                     Ok(())
                 }
-                TxStatus::Failed(reason) => {
+                TxStatus::Failed { reason, replicated } => {
+                    *replicated_failure = replicated;
                     mark_batch_fallback(task.task_id);
                     task.payout_resolution = Some(PayoutResolution::Failed);
                     task.payout_mined = None;
@@ -1063,7 +1148,8 @@ async fn settle_payout(
                     }
                     Ok(())
                 }
-                TxStatus::Failed(reason) => {
+                TxStatus::Failed { reason, replicated } => {
+                    *replicated_failure = replicated;
                     mark_batch_fallback(task.task_id);
                     task.payout_resolution = Some(PayoutResolution::Failed);
                     Err(TaskFault::Stuck(format!(
@@ -1220,7 +1306,8 @@ async fn check_evm_tx(
                     chain_height,
                 });
             }
-            if replicate_final || (replicate_dead && !receipt.succeeded()) {
+            let did_replicate = replicate_final || (replicate_dead && !receipt.succeeded());
+            if did_replicate {
                 let required_height = if client.max_confirmations == 0 {
                     block_number
                 } else {
@@ -1260,7 +1347,10 @@ async fn check_evm_tx(
             Ok(if receipt.succeeded() {
                 TxStatus::Confirmed(receipt)
             } else {
-                TxStatus::Failed("reverted on chain".to_string())
+                TxStatus::Failed {
+                    reason: "reverted on chain".to_string(),
+                    replicated: did_replicate,
+                }
             })
         }
         _ => {
@@ -1319,7 +1409,8 @@ async fn check_sol_tx(
             Ok(TxStatus::Confirmed(()))
         }
         SolTxStatus::Failed(err) => {
-            if (replicate_final || replicate_dead)
+            let did_replicate = replicate_final || replicate_dead;
+            if did_replicate
                 && !matches!(
                     client
                         .get_signature_status_replicated(&signature, 0)
@@ -1329,7 +1420,10 @@ async fn check_sol_tx(
             {
                 return Ok(TxStatus::Pending { seen: true });
             }
-            Ok(TxStatus::Failed(format!("failed on chain: {err}")))
+            Ok(TxStatus::Failed {
+                reason: format!("failed on chain: {err}"),
+                replicated: did_replicate,
+            })
         }
         SolTxStatus::Landed => Ok(TxStatus::Pending { seen: true }),
         SolTxStatus::Unknown => {
@@ -1444,7 +1538,7 @@ mod tests {
                 task.to_tx = Some(BridgeTx::Evm(false, [42; 32].into()));
                 task.stuck = true;
             }
-            conclude_payout_attempt(&mut task);
+            conclude_payout_attempt(&mut task, true);
             assert!(journal::get(op.id).unwrap().handled);
             assert!(task.to_tx.is_none() && task.payout_attempt.is_none() && !task.stuck);
             if resolution == PayoutResolution::Failed {
@@ -1453,6 +1547,32 @@ mod tests {
         }
         assert!(budget::reserve_gas("ETH", 301, at, 1_000).is_err());
         assert!(budget::reserve_gas("ETH", 300, at, 1_000).is_ok());
+
+        // Without replicated verification, a reverted batch payout MUST stay stuck
+        // for administrator review instead of auto-retrying (prevents single-replica double-spend).
+        let mut unverified = crate::store::tests::log(
+            Principal::from_slice(&[43]),
+            BridgeTarget::Icp,
+            BridgeTarget::Evm("ETH".into()),
+            BridgeTx::Icp(true, 99),
+        );
+        unverified.task_id = pending::next_id();
+        let mut op = journal::create(
+            unverified.user,
+            journal::Purpose::Payout(unverified.task_id),
+            at,
+        );
+        op.phase = journal::Phase::Signed;
+        op.batch_payout = true;
+        journal::put(&mut op);
+        unverified.payout_attempt = Some(op.id);
+        unverified.payout_resolution = Some(PayoutResolution::Failed);
+        unverified.to_tx = Some(BridgeTx::Evm(false, [43; 32].into()));
+        unverified.stuck = true;
+        conclude_payout_attempt(&mut unverified, false);
+        assert!(unverified.stuck);
+        assert!(unverified.to_tx.is_some());
+        assert_eq!(unverified.payout_attempt, Some(op.id));
     }
 
     #[test]
@@ -1462,7 +1582,7 @@ mod tests {
             payout_fault(&task, "ETH: threshold signature failed".into()),
             TaskFault::Transient(_)
         ));
-        conclude_payout_attempt(&mut task);
+        conclude_payout_attempt(&mut task, false);
         assert_eq!(task.payout_attempt, None);
         assert_eq!(task.payout_started_at, 0);
         assert_eq!(task.payout_resolution, None);
@@ -1478,7 +1598,7 @@ mod tests {
             payout_fault(&task, "ETH: threshold signature failed".into()),
             TaskFault::Stuck(_)
         ));
-        conclude_payout_attempt(&mut task);
+        conclude_payout_attempt(&mut task, false);
         assert_eq!(task.payout_attempt, Some(id));
         assert!(!journal::get(id).unwrap().handled);
     }
@@ -1502,7 +1622,7 @@ mod tests {
             payout_fault(&legacy, "operation already has a signature attempt".into()),
             TaskFault::Stuck(_)
         ));
-        conclude_payout_attempt(&mut legacy);
+        conclude_payout_attempt(&mut legacy, false);
         assert_eq!(legacy.payout_attempt, Some(legacy_id));
         assert_eq!(legacy.payout_resolution, Some(PayoutResolution::Failed));
 
@@ -1526,7 +1646,7 @@ mod tests {
             payout_fault(&rec, "operation already has a signature attempt".into()),
             TaskFault::Stuck(_)
         ));
-        conclude_payout_attempt(&mut rec);
+        conclude_payout_attempt(&mut rec, false);
         assert_eq!(rec.payout_attempt, Some(rec_id));
         assert_eq!(rec.payout_resolution, Some(PayoutResolution::Failed));
     }
@@ -1570,7 +1690,7 @@ mod tests {
             payout_fault(&task, "ICP: insufficient funds".into()),
             TaskFault::Stuck(_)
         ));
-        conclude_payout_attempt(&mut task);
+        conclude_payout_attempt(&mut task, false);
         assert_eq!(task.payout_resolution, Some(PayoutResolution::Failed));
         assert!(journal::get(id).unwrap().handled);
     }

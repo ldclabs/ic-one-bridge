@@ -199,6 +199,16 @@ pub struct PendingRouterApproval {
     pub spender: Address,
     pub amount: u128,
     pub transfer: SignedTransfer,
+    /// Set before calling `sign_with_ecdsa` so an ambiguous reply or callback
+    /// trap still reserves the nonce against subsequent bridge payouts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_signature: bool,
+    /// EIP-1559 fee caps used for this approval so a stuck unmined tx can be
+    /// safely replaced at the same nonce when gas rises.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub max_fee_per_gas: u128,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub max_priority_fee_per_gas: u128,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -331,22 +341,43 @@ impl State {
         }
     }
 
-    // v0.6.1 clients interpret 42 error rounds as a global admission pause.
-    // Report that pause only while there is no pair of healthy chains to use.
-    fn public_error_rounds(&self) -> u64 {
+    // v0.6.1 clients interpret `error_rounds >= MAX_ERROR_ROUNDS` as a global
+    // admission pause. Report that pause when repeated round traps occur
+    // (leaving `chain_error_rounds` below the limit) or when fewer than two
+    // ready chains remain healthy; otherwise clamp to `MAX_ERROR_ROUNDS - 1`
+    // so monitoring never sees a sudden drop from 41 to 0.
+    pub(crate) fn public_error_rounds(&self) -> u64 {
         if self.error_rounds < MAX_ERROR_ROUNDS {
             return self.error_rounds;
         }
-        let sol = (self.svm_token_address.0 != Pubkey::default()).then_some("SOL");
+        let any_chain_paused = self
+            .chain_error_rounds
+            .values()
+            .any(|&rounds| rounds >= MAX_ERROR_ROUNDS);
+        if !any_chain_paused {
+            return self.error_rounds;
+        }
+        let sol_ready = self.svm_token_address.0 != Pubkey::default()
+            && self.svm_mint_verified
+            && self.svm_providers.len() >= 2;
         let healthy = std::iter::once("ICP")
-            .chain(sol)
-            .chain(self.evm_token_contracts.keys().map(String::as_str))
+            .chain(sol_ready.then_some("SOL"))
+            .chain(self.evm_token_contracts.keys().filter_map(|c| {
+                self.evm_providers
+                    .get(c)
+                    .is_some_and(|(_, urls)| urls.len() >= 2)
+                    .then_some(c.as_str())
+            }))
             .filter(|chain| {
                 self.chain_error_rounds.get(*chain).copied().unwrap_or(0) < MAX_ERROR_ROUNDS
             })
             .take(2)
             .count();
-        if healthy == 2 { 0 } else { self.error_rounds }
+        if healthy == 2 {
+            MAX_ERROR_ROUNDS - 1
+        } else {
+            self.error_rounds
+        }
     }
 
     pub fn chain_nonce_window(&self, chain: &str) -> u8 {

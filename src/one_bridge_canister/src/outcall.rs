@@ -335,14 +335,56 @@ pub fn transform_rpc_response(args: TransformArgs) -> HttpRequestResult {
             if result.is_null() {
                 Some(Value::Null)
             } else {
-                // Keep the evidence for the requested transaction and balance delta.
-                // Missing fields must remain missing in their original containers.
+                // Canonicalize token-balance rows by `accountIndex` and strip
+                // volatile float representations (`uiAmount`) for 34-replica
+                // consensus, while keeping missing fields missing and leaving
+                // malformed rows intact so `parse_sol_deposit` still rejects them.
+                let canonical_token_balances = |v: &Value| -> Value {
+                    let Some(arr) = v.as_array() else {
+                        return v.clone();
+                    };
+                    let mut rows: Vec<(u64, Value)> = Vec::with_capacity(arr.len());
+                    for row in arr {
+                        let Some(idx) = row.get("accountIndex").and_then(Value::as_u64) else {
+                            return v.clone();
+                        };
+                        let Some(obj) = row.as_object() else {
+                            return v.clone();
+                        };
+                        let mut clean = serde_json::Map::new();
+                        clean.insert("accountIndex".into(), json!(idx));
+                        if let Some(mint) = obj.get("mint") {
+                            clean.insert("mint".into(), mint.clone());
+                        }
+                        if let Some(owner) = obj.get("owner") {
+                            clean.insert("owner".into(), owner.clone());
+                        }
+                        if let Some(ui) = obj.get("uiTokenAmount") {
+                            if let Some(amount) = ui.get("amount") {
+                                clean.insert("uiTokenAmount".into(), json!({ "amount": amount }));
+                            } else {
+                                clean.insert("uiTokenAmount".into(), ui.clone());
+                            }
+                        }
+                        rows.push((idx, Value::Object(clean)));
+                    }
+                    rows.sort_by_key(|(idx, _)| *idx);
+                    Value::Array(rows.into_iter().map(|(_, row)| row).collect())
+                };
                 Some(json!({
                     "slot": result.get("slot"),
                     "meta": result.get("meta").and_then(Value::as_object).map(|meta| {
                         meta.iter()
                             .filter(|(k, _)| matches!(k.as_str(),
                                 "err" | "preBalances" | "preTokenBalances" | "postTokenBalances"))
+                            .map(|(k, v)| {
+                                let val = if matches!(k.as_str(), "preTokenBalances" | "postTokenBalances") {
+                                    canonical_token_balances(v)
+                                } else {
+                                    v.clone()
+                                };
+                                (k.as_str(), val)
+                            })
                             .collect::<BTreeMap<_, _>>()
                     }),
                     "transaction": {
@@ -1011,7 +1053,11 @@ pub async fn json_rpc_batch_two<H: HttpOutcall>(
         for (url, reply) in replies {
             match reply {
                 Ok(batch) => {
-                    record_provider_ok(url);
+                    if batch.iter().any(Result::is_ok) {
+                        record_provider_ok(url);
+                    } else if !batch.is_empty() {
+                        record_provider_fail(url, now_ms());
+                    }
                     for (i, item) in batch.into_iter().enumerate() {
                         match item {
                             Ok(v) if votes[i].len() < 2 => votes[i].push(v),
@@ -1810,5 +1856,47 @@ pub mod tests {
             transform_mode::with_u64(transform_mode::EVM_MIN_BLOCK, 100),
         );
         assert_eq!(b1.body, b2.body);
+
+        // SOL_PARSED_TX sorts token balances, strips volatile float uiAmount,
+        // and preserves missing `meta.err` so strict parsing still rejects it.
+        let s1 = mk(
+            json!({"jsonrpc":"2.0","id":1,"result":{
+                "slot": 100,
+                "meta": {
+                    "err": null,
+                    "preBalances": [10, 20],
+                    "preTokenBalances": [
+                        {"accountIndex": 2, "mint": "M", "owner": "O2", "uiTokenAmount": {"amount": "5", "uiAmount": 0.5}},
+                        {"accountIndex": 1, "mint": "M", "owner": "O1", "uiTokenAmount": {"amount": "1", "uiAmount": 0.1}}
+                    ],
+                    "postTokenBalances": []
+                },
+                "transaction": {"signatures": ["sig"], "message": {"accountKeys": [], "instructions": []}}
+            }}),
+            vec![transform_mode::SOL_PARSED_TX],
+        );
+        let s2 = mk(
+            json!({"jsonrpc":"2.0","id":1,"result":{
+                "slot": 100,
+                "meta": {
+                    "err": null,
+                    "preBalances": [10, 20],
+                    "preTokenBalances": [
+                        {"accountIndex": 1, "mint": "M", "owner": "O1", "uiTokenAmount": {"amount": "1", "uiAmount": 0.1000000001}},
+                        {"accountIndex": 2, "mint": "M", "owner": "O2", "uiTokenAmount": {"amount": "5", "uiAmount": 0.50}}
+                    ],
+                    "postTokenBalances": []
+                },
+                "transaction": {"signatures": ["sig"], "message": {"accountKeys": [], "instructions": []}}
+            }}),
+            vec![transform_mode::SOL_PARSED_TX],
+        );
+        assert_eq!(s1.body, s2.body);
+        let missing_err = mk(
+            json!({"jsonrpc":"2.0","id":1,"result":{"slot":100,"meta":{"preTokenBalances":[],"postTokenBalances":[]},"transaction":{"signatures":["sig"],"message":{"accountKeys":[],"instructions":[]}}}}),
+            vec![transform_mode::SOL_PARSED_TX],
+        );
+        let parsed_missing: Value = serde_json::from_slice(&missing_err.body).unwrap();
+        assert!(parsed_missing["result"]["meta"].get("err").is_none());
     }
 }

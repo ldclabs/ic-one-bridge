@@ -205,6 +205,58 @@ mod tests {
         cancel_operation(entry.id, user).unwrap();
         assert_eq!(journal::get(entry.id).unwrap().revision, rev);
     }
+
+    #[test]
+    fn cancel_operation_reports_unexpired_wallet_fee_and_public_error_rounds_stays_monotonic() {
+        let user = Principal::from_slice(&[89]);
+        let id = pending::next_id();
+        STATE.with_borrow_mut(|s| {
+            s.pending_wallet_fees.insert(
+                user,
+                model::WalletFeePayment {
+                    id,
+                    created_at: now_ms(),
+                    amount: 5,
+                    ledger: Principal::from_slice(&[2]),
+                    expired: false,
+                },
+            );
+        });
+        let err = cancel_operation(id, user).unwrap_err();
+        assert!(err.contains("unresolved wallet fee payment"), "got: {err}");
+        STATE.with_borrow_mut(|s| {
+            s.pending_wallet_fees.get_mut(&user).unwrap().expired = true;
+        });
+        cancel_operation(id, user).unwrap();
+        assert!(STATE.with_borrow(|s| !s.pending_wallet_fees.contains_key(&user)));
+
+        // Repeated round traps (no single chain reached MAX_ERROR_ROUNDS) must stay visible.
+        let mut s = State::new();
+        s.error_rounds = MAX_ERROR_ROUNDS;
+        s.evm_token_contracts
+            .insert("BNB".into(), (Address::from([1; 20]), 18, 56));
+        s.evm_providers.insert(
+            "BNB".into(),
+            (
+                3,
+                vec!["https://a.example".into(), "https://b.example".into()],
+            ),
+        );
+        assert_eq!(s.public_error_rounds(), MAX_ERROR_ROUNDS);
+
+        // One paused chain with two ready healthy chains (ICP + BNB) clamps to MAX_ERROR_ROUNDS - 1.
+        s.evm_token_contracts
+            .insert("ETH".into(), (Address::from([2; 20]), 18, 1));
+        s.chain_error_rounds.insert("ETH".into(), MAX_ERROR_ROUNDS);
+        assert_eq!(s.public_error_rounds(), MAX_ERROR_ROUNDS - 1);
+
+        // Unverified Solana mint does NOT count as a ready healthy chain.
+        s.evm_providers.remove("BNB");
+        s.svm_token_address = (Pubkey::new_from_array([3; 32]), 8, Pubkey::default());
+        s.svm_providers = vec!["https://sa.example".into(), "https://sb.example".into()];
+        s.svm_mint_verified = false;
+        assert_eq!(s.public_error_rounds(), MAX_ERROR_ROUNDS);
+    }
 }
 mod engine;
 mod transactions;
@@ -341,9 +393,12 @@ pub async fn evm_sign(user: &Principal, message_hash: Vec<u8>) -> Result<Vec<u8>
     sign_with_ecdsa(key_name, derivation_path, message_hash).await
 }
 
-/// Enforces optional cycles and/or ICRC-2 token fees configured on
-/// `WalletTransferPolicy` for ad-hoc wallet helper calls. Privileged callers
-/// (controllers / governance) bypass user fees.
+/// Bounds `State.pending_wallet_fees` serialized inside `MemoryId 0` on upgrade.
+const MAX_PENDING_WALLET_FEES: usize = 2_048;
+
+/// Charges per-call quota, cooldown, optional cycles fee, and optional ICRC-2
+/// token fee configured in `WalletTransferPolicy` for ad-hoc wallet helper
+/// calls. Privileged callers (controllers / governance) bypass user fees.
 pub async fn charge_wallet_transfer(caller: Principal) -> Result<(), String> {
     #[cfg(not(test))]
     let privileged = ic_cdk::api::is_controller(&caller)
@@ -353,12 +408,13 @@ pub async fn charge_wallet_transfer(caller: Principal) -> Result<(), String> {
     if privileged {
         return Ok(());
     }
-    let (policy, ledger, verified, prior) = STATE.with_borrow(|s| {
+    let (policy, ledger, verified, prior, pending_fee_count) = STATE.with_borrow(|s| {
         (
             s.wallet_transfer_policy.clone(),
             s.token_ledger,
             s.ledger_verified,
             s.pending_wallet_fees.get(&caller).cloned(),
+            s.pending_wallet_fees.len(),
         )
     });
     if let Some(payment) = &prior
@@ -366,7 +422,12 @@ pub async fn charge_wallet_transfer(caller: Principal) -> Result<(), String> {
     {
         return Err(expired_wallet_fee(payment.id));
     }
+    if prior.is_none() && policy.token_fee > 0 && pending_fee_count >= MAX_PENDING_WALLET_FEES {
+        return Err("too many unresolved wallet fee payments; retry later".into());
+    }
     // A retry continues the original fee payment, including its cycles charge.
+    // On IC, `msg_cycles_accept` can only run before the first `.await`, so
+    // `cycles_fee` covers the ledger/RPC admission once quota and basic checks pass.
     let cycles_fee = if prior.is_some() {
         0
     } else {
@@ -1151,11 +1212,17 @@ pub(super) fn deposit_entry(
         if !deposit_matches(plan, from_chain, to_chain, amount, to_addr)? {
             return Err(format!("resume deposit operation {} first", entry.id));
         }
+        if let Some(request_id) = request_id {
+            journal::check_request_bindable(user, request_id, Some(entry.id))?;
+        }
         budget::admit_kind(user, kind)?;
         if let Some(request_id) = request_id {
             journal::bind_request(user, request_id, entry.id)?;
         }
         return Ok(entry);
+    }
+    if let Some(request_id) = request_id {
+        journal::check_request_bindable(user, request_id, None)?;
     }
     let plan =
         STATE.with_borrow(|s| plan_bridge(s, from_chain, to_chain, amount, to_addr, user))?;
@@ -1838,17 +1905,22 @@ pub(super) async fn run_operation(entry: journal::Entry) -> Result<BridgeTx, Str
 }
 
 pub fn cancel_operation(id: u64, owner: Principal) -> Result<(), String> {
-    if STATE.with_borrow_mut(|s| {
-        if s.pending_wallet_fees
-            .get(&owner)
-            .is_some_and(|p| p.id == id && p.expired)
-        {
-            s.pending_wallet_fees.remove(&owner);
-            return true;
+    if let Some(expired) = STATE.with_borrow_mut(|s| {
+        let payment = s.pending_wallet_fees.get(&owner)?;
+        if payment.id != id {
+            return None;
         }
-        false
+        let expired = payment.expired;
+        if expired {
+            s.pending_wallet_fees.remove(&owner);
+        }
+        Some(expired)
     }) {
-        return Ok(());
+        return if expired {
+            Ok(())
+        } else {
+            Err("an unresolved wallet fee payment cannot be cancelled until the ledger deduplication window expires".into())
+        };
     }
     let entry = journal::get(id)
         .filter(|e| e.owner == owner)

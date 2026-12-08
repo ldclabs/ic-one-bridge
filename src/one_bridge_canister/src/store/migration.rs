@@ -18,6 +18,14 @@ struct Progress {
     journal_target: u64,
     #[serde(default)]
     recovery_index_version: u8,
+    /// Cumulative token fees charged by wallet transfer helpers. Tracked
+    /// independently of `BRIDGE_LOGS` so a future archive re-scan preserves them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    wallet_icp_fees: u128,
+}
+
+fn is_zero(value: &u128) -> bool {
+    *value == 0
 }
 thread_local! {
     static PROGRESS: RefCell<StableCell<Cbor<Progress>, Memory>> = RefCell::new(StableCell::init(memory(mem::MIGRATION), Cbor(Progress::default())));
@@ -28,6 +36,7 @@ thread_local! {
 pub fn wallet_fee_collected(amount: u128) {
     PROGRESS.with_borrow_mut(|cell| {
         let mut progress = cell.get().0.clone();
+        progress.wallet_icp_fees = progress.wallet_icp_fees.saturating_add(amount);
         progress.icp_fees = progress.icp_fees.saturating_add(amount);
         cell.set(Cbor(progress));
     });
@@ -144,7 +153,7 @@ fn initialize_indexes() {
             // Revisit the archive in bounded batches instead of trusting that
             // a populated transaction index represents a completed payment.
             progress.next_archive = 0;
-            progress.icp_fees = 0;
+            progress.icp_fees = progress.wallet_icp_fees;
             progress.archive_index_version = 1;
             progress.journal_target = journal::last_id();
             cell.set(Cbor(progress));

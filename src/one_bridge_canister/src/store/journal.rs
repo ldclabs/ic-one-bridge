@@ -352,6 +352,10 @@ pub fn open_ids(take: usize) -> Vec<u64> {
 /// Returns up to `take` recoverable operations whose per-operation backoff has
 /// expired, skipping backed-off ones so one stuck operation never starves newer
 /// entries (including governance-reconciled `Completed` external deposits).
+/// Upper bound on scanning backed-off recovery operations per round so raising
+/// `max_pending` toward 100,000 cannot trip the IC per-message instruction cap.
+const RECOVERY_SCAN_LIMIT: usize = 4_096;
+
 pub fn open_ids_due(now: u64, take: usize) -> Vec<u64> {
     if take == 0 {
         return Vec::new();
@@ -359,6 +363,7 @@ pub fn open_ids_due(now: u64, take: usize) -> Vec<u64> {
     RETRY_AT.with_borrow(|backoff| {
         OPEN.with_borrow(|open| {
             open.keys_range((1, 0)..(2, 0))
+                .take(RECOVERY_SCAN_LIMIT)
                 .map(|(_, id)| id)
                 .filter(|id| backoff.get(id).is_none_or(|(_, at)| *at <= now))
                 .take(take)
@@ -372,7 +377,7 @@ pub fn next_recovery_due(now: u64) -> Option<u64> {
     RETRY_AT.with_borrow(|backoff| {
         OPEN.with_borrow(|open| {
             let mut next: Option<u64> = None;
-            for (_, id) in open.keys_range((1, 0)..(2, 0)) {
+            for (_, id) in open.keys_range((1, 0)..(2, 0)).take(RECOVERY_SCAN_LIMIT) {
                 let at = backoff.get(&id).map_or(now, |(_, at)| *at);
                 if at <= now {
                     return Some(now);
@@ -458,6 +463,24 @@ fn bind_request_key(key: &[u8], operation_id: u64) -> Result<(), String> {
 pub fn find_request(owner: Principal, id: &[u8]) -> Result<Option<Entry>, String> {
     let key = explicit_request_key(owner, id)?;
     Ok(REQUEST_IDS.with_borrow(|ids| ids.get(&key)).and_then(get))
+}
+
+/// Read-only check verifying `id` is well-formed and not already mapped to a
+/// different operation, so callers can fail before charging rate-limit quota.
+pub fn check_request_bindable(
+    owner: Principal,
+    id: &[u8],
+    operation_id: Option<u64>,
+) -> Result<(), String> {
+    let key = explicit_request_key(owner, id)?;
+    REQUEST_IDS.with_borrow(|ids| {
+        if let Some(existing) = ids.get(&key)
+            && operation_id != Some(existing)
+        {
+            return Err("request_id already belongs to another operation".into());
+        }
+        Ok(())
+    })
 }
 
 pub fn bind_request(owner: Principal, id: &[u8], operation_id: u64) -> Result<(), String> {

@@ -335,12 +335,23 @@ pub fn chain_reserved_by_other(chain: &str, id: u64) -> bool {
         .any(|owner| owner != id)
 }
 
-/// Number of distinct unmined EVM payouts currently holding a nonce on `chain`,
-/// excluding `exclude_id` (and deduplicating tasks that share one batch tx).
+/// Instruction-safe upper bound on scanning live unfinalized EVM payouts on one
+/// chain during nonce allocation. Failing closed past this bound avoids both
+/// nonce reuse and per-message instruction-limit traps when `max_pending` is
+/// raised very high.
+const MAX_LIVE_EVM_PAYOUT_SCAN: usize = 4_096;
+
+/// Number of distinct unmined EVM payouts (plus any active unmined router
+/// approval) currently holding a nonce on `chain`, excluding `exclude_id` and
+/// deduplicating tasks that share one batch tx.
 pub fn live_unmined_evm_count(chain: &str, exclude_id: Option<u64>) -> usize {
     let mut seen_nonces = BTreeSet::new();
     let mut unnumbered = 0usize;
-    for id in prefix_ids(chain_prefix(3, chain), usize::MAX, None) {
+    let ids = prefix_ids(chain_prefix(3, chain), MAX_LIVE_EVM_PAYOUT_SCAN + 1, None);
+    if ids.len() > MAX_LIVE_EVM_PAYOUT_SCAN {
+        return usize::MAX;
+    }
+    for id in ids {
         if Some(id) == exclude_id {
             continue;
         }
@@ -353,6 +364,14 @@ pub fn live_unmined_evm_count(chain: &str, exclude_id: Option<u64>) -> usize {
             Err(_) => unnumbered += 1,
         }
     }
+    STATE.with_borrow(|s| {
+        if let Some(approval) = s.pending_router_approvals.get(chain)
+            && (approval.pending_signature || approval.transfer.meta.raw.is_some())
+            && let TxDeadline::Nonce(nonce) = approval.transfer.meta.deadline
+        {
+            seen_nonces.insert(nonce);
+        }
+    });
     seen_nonces.len().saturating_add(unnumbered)
 }
 
@@ -409,7 +428,13 @@ pub fn next_evm_nonce(
     }
     let mut occupied = BTreeSet::new();
     let mut min_nonce = first;
-    for id in prefix_ids(chain_prefix(8, chain), usize::MAX, None) {
+    let ids = prefix_ids(chain_prefix(8, chain), MAX_LIVE_EVM_PAYOUT_SCAN + 1, None);
+    if ids.len() > MAX_LIVE_EVM_PAYOUT_SCAN {
+        return Err(format!(
+            "{chain}: more than {MAX_LIVE_EVM_PAYOUT_SCAN} live unfinalized EVM payouts; wait for finality"
+        ));
+    }
+    for id in ids {
         if Some(id) != exclude_id
             && let Some(task) = get(id)
             && let Some(nonce) = task_evm_nonce(&task)?
@@ -967,5 +992,44 @@ mod tests {
         let remaining_7_8 =
             INDEX.with_borrow(|index| index.range((Included(vec![7]), Excluded(vec![9]))).count());
         assert_eq!(remaining_7_8, 0);
+    }
+
+    #[test]
+    fn live_unmined_evm_count_tracks_active_and_pending_signature_router_approvals() {
+        reset();
+        STATE.with_borrow_mut(|s| {
+            s.pending_router_approvals.insert(
+                "ETH".into(),
+                model::PendingRouterApproval {
+                    spender: Address::from([0xaa; 20]),
+                    amount: 100,
+                    transfer: SignedTransfer {
+                        tx: BridgeTx::Evm(false, [0; 32].into()),
+                        meta: TxMeta {
+                            deadline: TxDeadline::Nonce(7),
+                            raw: None,
+                            svm_validity: None,
+                        },
+                    },
+                    pending_signature: true,
+                    max_fee_per_gas: 10,
+                    max_priority_fee_per_gas: 2,
+                },
+            );
+        });
+        assert_eq!(live_unmined_evm_count("ETH", None), 1);
+        assert_eq!(next_evm_nonce("ETH", 7, 4, None), Ok(8));
+
+        // Once mined and raw bytes stripped (still retained briefly for shallow reorg safety),
+        // it no longer consumes an unmined slot, while still reserving nonce 7 if `first` reorgs back.
+        STATE.with_borrow_mut(|s| {
+            s.pending_router_approvals
+                .get_mut("ETH")
+                .unwrap()
+                .pending_signature = false;
+        });
+        assert_eq!(live_unmined_evm_count("ETH", None), 0);
+        assert_eq!(next_evm_nonce("ETH", 7, 4, None), Ok(8));
+        STATE.with_borrow_mut(|s| s.pending_router_approvals.remove("ETH"));
     }
 }

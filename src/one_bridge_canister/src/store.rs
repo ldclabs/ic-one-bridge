@@ -577,7 +577,9 @@ enum TxStatus<C> {
     /// Executed successfully and deep enough in the chain.
     Confirmed(C),
     /// Executed and failed. It moved nothing, and it burned its fee.
-    Failed(String),
+    /// `replicated` is `true` only when the failure verdict itself passed
+    /// replicated subnet consensus (`is_replicated = true`).
+    Failed { reason: String, replicated: bool },
     /// Can never execute any more: replaced, or expired.
     Dead(String),
 }
